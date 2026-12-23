@@ -15,7 +15,7 @@ The worker runs in a loop (default: every 15 minutes), serving **one mailbox**:
 
 1. Resolves which Roundcube user (`users.user_id`) this mailbox belongs to
 2. Recalculates `due_bucket` from stored `due_date`s (so "today"/"tomorrow" never go stale)
-3. Fetches the oldest not-yet-processed emails (a backlog drains over several runs)
+3. Fetches the oldest not-yet-processed emails (a backlog drains over several runs), searching in ascending UID windows from the newest processed UID so folders with hundreds of thousands of messages stay within IMAP response limits
 4. Sends new emails + this user's current items to the LLM
 5. LLM returns JSON actions (add/update/cancel/complete) with `due_date`s; the worker computes `due_bucket`s in code
 6. Applies the actions **and** records the emails as processed in a single database transaction — if the LLM or applying actions fails, nothing is recorded and the same emails are retried next cycle
@@ -105,7 +105,7 @@ Merge the `ai-inbox` service from `docker-compose.yml` into your existing compos
 | `ROUNDCUBE_DB_PREFIX` | *(empty)* | Optional prefix for the Roundcube `users` table only (e.g. `rc_`). The `ai_inbox_*` tables are always unprefixed |
 | `BACKFILL_NULL_USER_ROWS` | `auto` | How to handle pre-existing `user_id IS NULL` rows. `auto` (default): claim them only when provably this mailbox's (single Roundcube user, or stored emails match this mailbox's headers) — see "Upgrading". `true`: always assign them to this worker's user. `false`: never |
 | `TIMEZONE` | *(unset)* | Optional explicit IANA timezone defining "today" for due dates/buckets, e.g. `America/Chicago`. When unset, the timezone comes from the user's Roundcube preferences, then `UTC`. See "Timezone" |
-| `LOOKBACK_DAYS` | `7` | First-run baseline window: on a user's first run only mail newer than this is imported. After that, unprocessed mail is fetched by UID regardless of age, so a backlog that ages past this window during an outage is not stranded |
+| `LOOKBACK_DAYS` | `7` | First-run baseline window: on a user's first run only mail newer than this is imported. After that, only mail newer than the newest processed UID is fetched — new arrivals regardless of age, so a backlog that ages past this window during an outage is not stranded; older unprocessed holes below that watermark are left alone (the worker is not a history importer) |
 | `POLL_INTERVAL` | `900` | Seconds between runs |
 | `MAX_EMAILS_PER_RUN` | `50` | Max emails processed per cycle (oldest unprocessed first) |
 | `MAX_EMAIL_CHARS` | `3000` | Per-email body truncation for the LLM |

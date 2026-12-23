@@ -21,9 +21,9 @@ def test_oldest_unprocessed_first_when_more_than_max(fake_imap, monkeypatch):
 def test_backlog_drains_oldest_first_over_runs(fake_imap, monkeypatch):
     """Regression: old code took the newest MAX first, then filtered.
 
-    Post-baseline the search is ALL + processed-filter (see below), so a
-    backlog larger than MAX drains oldest-first over successive runs:
-    processed grows 1,2 -> 3,4 -> 5.
+    Post-baseline the search is by UID watermark + processed-filter (see
+    below), so a backlog larger than MAX drains oldest-first over
+    successive runs: processed grows 1,2 -> 3,4 -> 5.
     """
     monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 2)
     fake_imap.reset([1, 2, 3, 4, 5])
@@ -45,7 +45,10 @@ def test_aged_out_backlog_not_stranded_by_lookback(fake_imap, monkeypatch):
 
     emails = imap_client.fetch_new_emails(SINCE, exclude_uids={"1", "2", "3"})
 
-    assert fake_imap.search_calls == [["ALL"]]
+    # Post-baseline search walks UID windows from just above the watermark
+    # (newest processed UID, 3) up to UIDNEXT-1 (10) instead of one giant
+    # SEARCH ALL.
+    assert fake_imap.search_calls == [["UID", "4:10"]]
     assert _uids(emails) == ["4", "5", "6", "7", "8"]  # aged backlog, oldest first
 
 
@@ -63,12 +66,59 @@ def test_first_run_uses_lookback_window_as_baseline(fake_imap, monkeypatch):
     assert _uids(emails) == ["8", "9", "10"]
 
 
-def test_pre_baseline_uids_stay_out_of_scope(fake_imap, monkeypatch):
-    """UIDs older than the oldest processed UID predate the first-run
-    baseline window and are intentionally never fetched."""
+def test_windowed_search_stops_at_limit(fake_imap, monkeypatch):
+    """Windows ascend from the baseline and stop once MAX is collected --
+    no need to scan the rest of a huge folder."""
+    monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 3)
+    monkeypatch.setattr(imap_client, "_UID_WINDOW", 4)
+    fake_imap.reset(list(range(1, 21)))
+
+    emails = imap_client.fetch_new_emails(SINCE, exclude_uids={"2"})
+
+    assert _uids(emails) == ["3", "4", "5"]
+    assert fake_imap.search_calls == [["UID", "3:6"]]  # first window above watermark
+
+
+def test_windowed_search_skips_empty_windows(fake_imap, monkeypatch):
+    """An entirely deleted UID range must not end the scan: windows run
+    to UIDNEXT, so mail beyond the gap is still found."""
+    monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 10)
+    monkeypatch.setattr(imap_client, "_UID_WINDOW", 4)
+    fake_imap.reset([1, 2, 90, 91])
+
+    emails = imap_client.fetch_new_emails(SINCE, exclude_uids={"1"})
+
+    assert _uids(emails) == ["2", "90", "91"]
+    assert fake_imap.search_calls[0] == ["UID", "2:5"]
+    assert ["UID", "90:91"] in fake_imap.search_calls  # gap windows searched past
+
+
+def test_windowed_search_falls_back_to_all_without_uidnext(fake_imap, monkeypatch):
+    monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 10)
+    fake_imap.reset([1, 2, 3, 4, 5])
+    fake_imap.folder_status_error = RuntimeError("STATUS unsupported")
+
+    emails = imap_client.fetch_new_emails(SINCE, exclude_uids={"1"})
+
+    assert _uids(emails) == ["2", "3", "4", "5"]
+    assert fake_imap.search_calls == [["ALL"]]
+
+
+def test_holes_below_watermark_stay_out_of_scope(fake_imap, monkeypatch):
+    """Unprocessed mail at/below the newest processed UID (the watermark)
+    is history, not backlog -- e.g. gaps left by years of lookback-window
+    imports. Only new arrivals above the watermark are fetched, so a
+    long-lived mailbox does not get imported wholesale."""
+    monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 10)
     fake_imap.reset(list(range(1, 11)))
-    emails = imap_client.fetch_new_emails(SINCE, exclude_uids={"8", "9", "10"})
-    assert emails == []
+
+    emails = imap_client.fetch_new_emails(SINCE, exclude_uids={"2", "5"})
+
+    assert _uids(emails) == ["6", "7", "8", "9", "10"]  # holes 1,3,4 skipped
+    assert fake_imap.search_calls == [["UID", "6:10"]]
+
+    # Watermark at the newest UID in the folder: nothing new.
+    assert imap_client.fetch_new_emails(SINCE, exclude_uids={"8", "9", "10"}) == []
 
 
 def test_exclude_uids_accepts_ints_and_strs(fake_imap, monkeypatch):
