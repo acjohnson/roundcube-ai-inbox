@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MYSQL_ROOT_PASSWORD: testroot
+          MYSQL_DATABASE: roundcube_ai_inbox_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      TEST_DB_HOST: 127.0.0.1
+      TEST_DB_PORT: "3306"
+      TEST_DB_USER: root
+      TEST_DB_PASSWORD: testroot
+      TEST_DB_NAME: roundcube_ai_inbox_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run tests (DB tests use the MariaDB service container)
+        run: pytest -q
+
+  docker-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t ai-inbox:test .
+      # python:3.12-slim has no system tzdata; the tzdata pip package in
+      # requirements.txt must make ZoneInfo work for TIMEZONE.
+      - name: Verify timezone database works in the slim image
+        run: >-
+          docker run --rm ai-inbox:test python -c
+          "from zoneinfo import ZoneInfo; print(ZoneInfo('America/Chicago'));
+          print(ZoneInfo('Pacific/Auckland'))"

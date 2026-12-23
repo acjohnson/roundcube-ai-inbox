@@ -7,6 +7,12 @@
 #   IMAP_HOST, IMAP_PORT, IMAP_USER, IMAP_PASSWORD
 #   LLM_API_KEY
 #   DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
+# Optional: ROUNDCUBE_USER (defaults to IMAP_USER), ROUNDCUBE_MAIL_HOST,
+#   ROUNDCUBE_DB_PREFIX, TIMEZONE (default UTC), BACKFILL_NULL_USER_ROWS
+#   (default false; see README "Upgrading")
+#
+# Multi-user: run one ai-inbox service per mailbox, each with its own
+# IMAP_USER / ROUNDCUBE_USER. One worker process serves one mailbox.
 
 services:
   ai-inbox:
@@ -31,6 +37,11 @@ services:
       DB_NAME: ${DB_NAME:-roundcubemail}
       DB_USER: ${DB_USER:-roundcube}
       DB_PASSWORD: ${DB_PASSWORD}
+      ROUNDCUBE_USER: ${ROUNDCUBE_USER:-}
+      ROUNDCUBE_MAIL_HOST: ${ROUNDCUBE_MAIL_HOST:-}
+      ROUNDCUBE_DB_PREFIX: ${ROUNDCUBE_DB_PREFIX:-}
+      TIMEZONE: ${TIMEZONE:-UTC}
+      BACKFILL_NULL_USER_ROWS: ${BACKFILL_NULL_USER_ROWS:-false}
       LOOKBACK_DAYS: ${LOOKBACK_DAYS:-7}
       POLL_INTERVAL: ${POLL_INTERVAL:-900}
     depends_on:

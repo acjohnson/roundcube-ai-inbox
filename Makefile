@@ -10,3 +10,6 @@ rebuild:
 
 push: build
 	docker push $(FULLTAG)
+
+test:
+	python -m pytest -q

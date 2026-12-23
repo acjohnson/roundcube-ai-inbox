@@ -19,8 +19,16 @@ def connect():
     return client
 
 
-def fetch_new_emails(since_date):
-    """Fetch emails newer than since_date. Returns list of email dicts."""
+def fetch_new_emails(since_date, exclude_uids=None):
+    """Fetch up to MAX_EMAILS_PER_RUN oldest not-yet-processed emails.
+
+    Processed UIDs (``exclude_uids``, compared as strings) are filtered out
+    FIRST, then the oldest remaining UIDs are taken. Taking the newest N
+    first (the old behaviour) meant a backlog larger than
+    MAX_EMAILS_PER_RUN whose newest N were already processed would never
+    reach the older unprocessed mail. Returns list of email dicts in
+    ascending UID (oldest-first) order.
+    """
     client = connect()
     try:
         since_str = since_date.strftime("%d-%b-%Y")
@@ -30,8 +38,15 @@ def fetch_new_emails(since_date):
         if not uids:
             return []
 
-        # Limit to most recent N emails
-        uids = uids[-Config.MAX_EMAILS_PER_RUN:]
+        exclude = {str(uid) for uid in (exclude_uids or set())}
+        # IMAP UIDs are ascending ints; sort numerically so "oldest first"
+        # does not depend on server/client ordering quirks.
+        try:
+            ordered = sorted(uids, key=lambda u: int(u))
+        except (TypeError, ValueError):
+            ordered = sorted(uids, key=lambda u: str(u))
+        candidates = [uid for uid in ordered if str(uid) not in exclude]
+        uids = candidates[: Config.MAX_EMAILS_PER_RUN]
 
         emails = []
         for uid in uids:
@@ -165,5 +180,13 @@ def _parse_date(date_str):
 
 
 def get_lookback_date():
-    """Return the date to start fetching from."""
-    return datetime.now(timezone.utc) - timedelta(days=Config.LOOKBACK_DAYS)
+    """Return the date to start fetching from.
+
+    Based on "today" in the configured TIMEZONE (not server-local time):
+    the current instant in that timezone, minus LOOKBACK_DAYS. The returned
+    aware datetime's calendar date is what fetch_new_emails puts in SINCE.
+    """
+    from due_dates import get_timezone
+
+    now_tz = datetime.now(timezone.utc).astimezone(get_timezone())
+    return now_tz - timedelta(days=Config.LOOKBACK_DAYS)

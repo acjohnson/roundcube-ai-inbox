@@ -1,0 +1,672 @@
+"""Database tests against real MariaDB (CI service container).
+
+Skipped locally when no MariaDB is reachable (see conftest.clean_db);
+GitHub Actions runs these against a mariadb service.
+"""
+
+import logging
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+import db as db_module
+import llm_client
+import worker
+from config import Config
+
+TODAY = date(2026, 1, 15)
+TOMORROW = TODAY + timedelta(days=1)
+
+
+def _columns(clean_db, table):
+    rows = clean_db.query(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s", (table,)
+    )
+    return {r["COLUMN_NAME"] for r in rows}
+
+
+def _indexes(clean_db, table):
+    rows = clean_db.query(
+        "SELECT INDEX_NAME, COLUMN_NAME, SEQ_IN_INDEX FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s "
+        "ORDER BY INDEX_NAME, SEQ_IN_INDEX", (table,)
+    )
+    out = {}
+    for r in rows:
+        out.setdefault(r["INDEX_NAME"], []).append(r["COLUMN_NAME"])
+    return out
+
+
+def _drop_ai_tables(clean_db):
+    for table in ("ai_inbox_emails", "ai_inbox_items", "ai_inbox_runs"):
+        clean_db.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+def _email(uid, subject="Subject"):
+    return {"uid": str(uid), "subject": subject, "sender": "s@example.com",
+            "body": "body text",
+            "date": datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc)}
+
+
+# --------------------------------------------------------------------------
+# Migrations
+# --------------------------------------------------------------------------
+
+OLD_INIT_DB_SCHEMA = [
+    """CREATE TABLE ai_inbox_emails (
+        id INT AUTO_INCREMENT PRIMARY KEY, uid VARCHAR(255) NOT NULL,
+        folder VARCHAR(255) NOT NULL DEFAULT 'INBOX', subject TEXT, sender TEXT,
+        date DATETIME, processed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_uid_folder (uid, folder)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
+    """CREATE TABLE ai_inbox_items (
+        id INT AUTO_INCREMENT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
+        due_bucket VARCHAR(50) NOT NULL DEFAULT 'other',
+        status VARCHAR(20) NOT NULL DEFAULT 'active', source_uid VARCHAR(255),
+        source_folder VARCHAR(255) DEFAULT 'INBOX', source_subject TEXT,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
+    """CREATE TABLE ai_inbox_runs (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, finished_at DATETIME,
+        emails_processed INT DEFAULT 0, items_added INT DEFAULT 0, items_updated INT DEFAULT 0,
+        items_cancelled INT DEFAULT 0, items_completed INT DEFAULT 0, error TEXT
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
+]
+
+
+def test_migration_from_old_schema_and_running_twice(clean_db):
+    _drop_ai_tables(clean_db)
+    for stmt in OLD_INIT_DB_SCHEMA:
+        clean_db.execute(stmt)
+    clean_db.execute(
+        "INSERT INTO ai_inbox_items (title, due_bucket, status) VALUES ('Legacy', 'today', 'active')"
+    )
+    clean_db.execute(
+        "INSERT INTO ai_inbox_emails (uid, folder, subject) VALUES ('42', 'INBOX', 'Old')"
+    )
+    clean_db.execute("INSERT INTO ai_inbox_runs (error) VALUES ('old failure')")
+
+    db_module.init_db()
+    db_module.init_db()  # second run must be a no-op, not an error
+
+    assert {"user_id", "uid", "folder"} <= _columns(clean_db, "ai_inbox_emails")
+    assert {"user_id", "due_date", "source_folder"} <= _columns(clean_db, "ai_inbox_items")
+    assert "user_id" in _columns(clean_db, "ai_inbox_runs")
+
+    email_indexes = _indexes(clean_db, "ai_inbox_emails")
+    assert email_indexes.get("uq_user_uid_folder") == ["user_id", "uid", "folder"]
+    assert "uq_uid_folder" not in email_indexes
+    assert _indexes(clean_db, "ai_inbox_items").get("idx_user_status") == ["user_id", "status"]
+    assert _indexes(clean_db, "ai_inbox_runs").get("idx_user_started_at") == ["user_id", "started_at"]
+
+    # Pre-existing rows are preserved untouched: still unowned, legacy
+    # bucket intact, no invented due_date.
+    items = clean_db.query("SELECT * FROM ai_inbox_items")
+    assert len(items) == 1
+    assert items[0]["user_id"] is None
+    assert items[0]["due_date"] is None
+    assert items[0]["due_bucket"] == "today"
+    assert clean_db.query("SELECT user_id FROM ai_inbox_emails")[0]["user_id"] is None
+    assert clean_db.query("SELECT user_id FROM ai_inbox_runs")[0]["user_id"] is None
+
+
+def test_migration_from_old_schema_sql_variant(clean_db):
+    """Old schema.sql lacked source_folder and had unused body_preview."""
+    _drop_ai_tables(clean_db)
+    clean_db.execute(OLD_INIT_DB_SCHEMA[0].replace(
+        "date DATETIME,", "date DATETIME, body_preview TEXT,"))
+    clean_db.execute("""CREATE TABLE ai_inbox_items (
+        id INT AUTO_INCREMENT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
+        due_bucket VARCHAR(50) NOT NULL DEFAULT 'other',
+        status VARCHAR(20) NOT NULL DEFAULT 'active', source_uid VARCHAR(255),
+        source_subject TEXT,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+    clean_db.execute(OLD_INIT_DB_SCHEMA[2])
+
+    db_module.init_db()
+    db_module.init_db()
+
+    assert "source_folder" in _columns(clean_db, "ai_inbox_items")
+    assert "due_date" in _columns(clean_db, "ai_inbox_items")
+    # body_preview from a manual old install is ignored, not dropped.
+    assert "body_preview" in _columns(clean_db, "ai_inbox_emails")
+    assert _indexes(clean_db, "ai_inbox_emails").get("uq_user_uid_folder") == [
+        "user_id", "uid", "folder"]
+
+
+def test_migration_tolerates_manually_added_user_id_columns(clean_db):
+    """Plugin README may have had admins add items/runs user_id by hand."""
+    _drop_ai_tables(clean_db)
+    for stmt in OLD_INIT_DB_SCHEMA:
+        clean_db.execute(stmt)
+    clean_db.execute("ALTER TABLE ai_inbox_items ADD COLUMN user_id INT UNSIGNED NULL")
+    clean_db.execute("ALTER TABLE ai_inbox_runs ADD COLUMN user_id INT UNSIGNED NULL")
+
+    db_module.init_db()
+    db_module.init_db()  # must not error on the pre-existing columns/indexes
+
+    assert _indexes(clean_db, "ai_inbox_items").get("idx_user_status") == ["user_id", "status"]
+    assert _indexes(clean_db, "ai_inbox_runs").get("idx_user_started_at") == ["user_id", "started_at"]
+    assert "user_id" in _columns(clean_db, "ai_inbox_emails")
+
+
+# --------------------------------------------------------------------------
+# User resolution
+# --------------------------------------------------------------------------
+
+def test_resolve_user_by_username(clean_db, monkeypatch):
+    alice = clean_db.seed_user("alice@example.com", "mail.example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice@example.com")
+    assert db_module.resolve_roundcube_user_id() == alice
+
+
+def test_resolve_unknown_user_returns_none(clean_db, monkeypatch):
+    clean_db.seed_user("alice@example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "nobody@example.com")
+    assert db_module.resolve_roundcube_user_id() is None
+
+
+def test_resolve_ambiguous_user_returns_none_unless_mail_host_matches(clean_db, monkeypatch):
+    clean_db.seed_user("sam@example.com", "a.example.com")
+    bob_host_id = clean_db.seed_user("sam@example.com", "b.example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "sam@example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_MAIL_HOST", "")
+    assert db_module.resolve_roundcube_user_id() is None  # do not guess
+
+    monkeypatch.setattr(Config, "ROUNDCUBE_MAIL_HOST", "b.example.com")
+    assert db_module.resolve_roundcube_user_id() == bob_host_id
+
+
+def test_resolve_with_db_prefix(clean_db, monkeypatch):
+    clean_db.execute("""CREATE TABLE rc_users (
+        user_id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        username VARCHAR(255) NOT NULL DEFAULT '', mail_host VARCHAR(255) NOT NULL DEFAULT '')""")
+    clean_db.execute(
+        "INSERT INTO rc_users (user_id, username, mail_host) VALUES (42, 'alice@example.com', 'h')"
+    )
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice@example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_DB_PREFIX", "rc_")
+    assert db_module.resolve_roundcube_user_id() == 42
+
+    monkeypatch.setattr(Config, "ROUNDCUBE_DB_PREFIX", "rc_; DROP TABLE users")
+    with pytest.raises(ValueError):
+        db_module.resolve_roundcube_user_id()
+
+
+# --------------------------------------------------------------------------
+# Per-user isolation
+# --------------------------------------------------------------------------
+
+def test_two_users_same_uid_and_folder_stay_separate(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+
+    db_module.record_email(alice, "100", "INBOX", "For Alice", "a@x", None)
+    db_module.record_email(bob, "100", "INBOX", "For Bob", "b@x", None)
+    # Duplicate for the same user is ignored; the other user is unaffected.
+    db_module.record_email(alice, "100", "INBOX", "Dup", "a@x", None)
+
+    assert db_module.get_processed_uids(alice, "INBOX") == {"100"}
+    assert db_module.get_processed_uids(bob, "INBOX") == {"100"}
+    rows = clean_db.query(
+        "SELECT user_id, subject FROM ai_inbox_emails ORDER BY user_id")
+    assert [(r["user_id"], r["subject"]) for r in rows] == [
+        (alice, "For Alice"), (bob, "For Bob")]
+
+    db_module.apply_actions(
+        [{"op": "add", "title": "Alice task", "source_uid": "100"}],
+        alice, valid_item_ids=set(), batch_uids={"100"}, today=TODAY)
+    db_module.apply_actions(
+        [{"op": "add", "title": "Bob task", "source_uid": "100"}],
+        bob, valid_item_ids=set(), batch_uids={"100"}, today=TODAY)
+
+    assert [i["title"] for i in db_module.get_active_items(alice)] == ["Alice task"]
+    assert [i["title"] for i in db_module.get_active_items(bob)] == ["Bob task"]
+
+
+def test_get_active_items_scoped_and_includes_due_date(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+    clean_db.add_item_raw(alice, "Alice active", due_date=TODAY)
+    clean_db.add_item_raw(alice, "Alice done", status="completed")
+    clean_db.add_item_raw(bob, "Bob active")
+
+    items = db_module.get_active_items(alice)
+    assert [i["title"] for i in items] == ["Alice active"]
+    assert items[0]["due_date"] == TODAY
+    assert items[0]["user_id"] == alice
+
+
+def test_scoped_sql_prevents_cross_user_update_even_if_id_leaked(clean_db):
+    """Defence in depth: valid_ids containing another user's id still
+    cannot change that user's row (WHERE user_id = ...)."""
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+    bob_item = clean_db.add_item_raw(bob, "Bob item")
+
+    counts = db_module.apply_actions(
+        [{"op": "cancel", "item_id": bob_item}],
+        alice, valid_item_ids={bob_item}, today=TODAY)
+
+    assert counts["cancelled"] == 0
+    assert clean_db.get_item(bob_item)["status"] == "active"
+
+
+# --------------------------------------------------------------------------
+# Action validation
+# --------------------------------------------------------------------------
+
+def test_each_invalid_action_skipped_valid_ones_applied(clean_db, caplog):
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+    item_a = clean_db.add_item_raw(
+        alice, "Original A", description="keep me", due_date=TOMORROW, due_bucket="tomorrow")
+    item_c = clean_db.add_item_raw(alice, "To cancel")
+    item_d = clean_db.add_item_raw(alice, "To complete")
+    item_bob = clean_db.add_item_raw(bob, "Bob item")
+
+    actions = [
+        # valid
+        {"op": "add", "title": "Valid add", "source_uid": 101,
+         "due_date": (TODAY + timedelta(days=2)).isoformat()},
+        # invalid: not a dict / no op / unknown op
+        "not-a-dict",
+        {},
+        {"op": "explode", "title": "Boom"},
+        {"op": 123, "title": "Boom"},
+        # invalid adds: no/blank title
+        {"op": "add"},
+        {"op": "add", "title": "   "},
+        {"op": "add", "title": None},
+        # invalid item references
+        {"op": "update", "item_id": item_bob, "title": "hijacked"},
+        {"op": "cancel", "item_id": item_bob},
+        {"op": "update", "item_id": 999999, "title": "ghost"},
+        {"op": "complete", "item_id": "not-a-number"},
+        {"op": "cancel"},  # no item_id
+        # invalid update payloads (must not NULL out NOT NULL title)
+        {"op": "update", "item_id": item_a, "title": None},
+        {"op": "update", "item_id": item_a, "title": ""},
+        {"op": "update", "item_id": item_a},  # no fields at all
+        # valid partial update: title only
+        {"op": "update", "item_id": item_a, "title": "Renamed A"},
+        # valid cancel / complete
+        {"op": "cancel", "item_id": item_c},
+        {"op": "complete", "item_id": item_d},
+        # valid add, but source_uid not in batch -> NULL; bad date -> null
+        {"op": "add", "title": "Bad source and date", "source_uid": "999",
+         "due_date": "next Friday"},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="db"):
+        counts = db_module.apply_actions(
+            actions, alice, valid_item_ids={item_a, item_c, item_d},
+            batch_uids={"100", "101"}, today=TODAY)
+
+    assert counts == {"added": 2, "updated": 1, "cancelled": 1, "completed": 1}
+    assert "Skipping invalid" in caplog.text
+
+    a = clean_db.get_item(item_a)
+    assert a["title"] == "Renamed A"
+    assert a["description"] == "keep me"      # untouched by partial update
+    assert a["due_date"] == TOMORROW           # untouched (field not provided)
+    assert a["due_bucket"] == "tomorrow"
+
+    assert clean_db.get_item(item_c)["status"] == "cancelled"
+    assert clean_db.get_item(item_d)["status"] == "completed"
+
+    bob_item = clean_db.get_item(item_bob)
+    assert bob_item["title"] == "Bob item" and bob_item["status"] == "active"
+
+    alice_items = {i["title"]: i for i in db_module.get_active_items(alice)}
+    valid_add = alice_items["Valid add"]
+    assert valid_add["source_uid"] == "101"    # int compared/stored as string
+    assert valid_add["due_date"] == TODAY + timedelta(days=2)
+    assert valid_add["due_bucket"] == "this_week"
+
+    bad = alice_items["Bad source and date"]
+    assert bad["source_uid"] is None
+    assert bad["due_date"] is None and bad["due_bucket"] == "other"
+
+
+def test_update_changes_only_provided_fields(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    item = clean_db.add_item_raw(
+        alice, "Title", description="desc", due_date=TODAY + timedelta(days=7),
+        due_bucket="this_week")
+
+    # description only
+    db_module.apply_actions(
+        [{"op": "update", "item_id": item, "description": "new desc"}],
+        alice, valid_item_ids={item}, today=TODAY)
+    row = clean_db.get_item(item)
+    assert (row["title"], row["description"]) == ("Title", "new desc")
+    assert row["due_date"] == TODAY + timedelta(days=7)
+
+    # explicit null due_date clears date and resets bucket to other
+    db_module.apply_actions(
+        [{"op": "update", "item_id": item, "due_date": None}],
+        alice, valid_item_ids={item}, today=TODAY)
+    row = clean_db.get_item(item)
+    assert row["due_date"] is None and row["due_bucket"] == "other"
+    assert row["title"] == "Title"
+
+    # explicit description null clears description only
+    db_module.apply_actions(
+        [{"op": "update", "item_id": item, "description": None}],
+        alice, valid_item_ids={item}, today=TODAY)
+    assert clean_db.get_item(item)["description"] is None
+
+
+def test_legacy_undated_item_keeps_bucket_on_partial_update(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    legacy = clean_db.add_item_raw(alice, "Legacy", due_bucket="today", due_date=None)
+
+    db_module.apply_actions(
+        [{"op": "update", "item_id": legacy, "title": "Legacy renamed"}],
+        alice, valid_item_ids={legacy}, today=TODAY)
+
+    row = clean_db.get_item(legacy)
+    assert row["title"] == "Legacy renamed"
+    assert row["due_date"] is None and row["due_bucket"] == "today"
+
+
+def test_add_due_date_parsing_and_bucket(clean_db, caplog):
+    alice = clean_db.seed_user("alice@example.com")
+    actions = [
+        {"op": "add", "title": "Tomorrow", "due_date": TOMORROW.isoformat()},
+        {"op": "add", "title": "Invalid date", "due_date": "2026-02-30"},
+        {"op": "add", "title": "No date"},
+        {"op": "add", "title": "Old bucket style", "due_bucket": "today"},
+    ]
+    with caplog.at_level(logging.WARNING, logger="due_dates"):
+        db_module.apply_actions(actions, alice, valid_item_ids=set(),
+                                batch_uids=set(), today=TODAY)
+    by_title = {i["title"]: i for i in db_module.get_active_items(alice)}
+
+    assert by_title["Tomorrow"]["due_bucket"] == "tomorrow"
+    assert by_title["Tomorrow"]["due_date"] == TOMORROW
+    assert by_title["Invalid date"]["due_date"] is None
+    assert by_title["Invalid date"]["due_bucket"] == "other"
+    assert "Invalid due_date" in caplog.text
+    assert by_title["No date"]["due_bucket"] == "other"
+    # due_bucket from the LLM is ignored; buckets are computed in code.
+    assert by_title["Old bucket style"]["due_date"] is None
+    assert by_title["Old bucket style"]["due_bucket"] == "other"
+
+
+# --------------------------------------------------------------------------
+# Transaction: apply + record emails atomically
+# --------------------------------------------------------------------------
+
+def test_rollback_when_applying_actions_fails(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    actions = [
+        {"op": "add", "title": "Would be added", "source_uid": "100"},
+        # Valid per validation, but exceeds VARCHAR(255) in MariaDB strict
+        # mode -> database error mid-transaction.
+        {"op": "add", "title": "Poison", "source_folder": "x" * 300},
+    ]
+    with pytest.raises(Exception):
+        db_module.apply_actions_and_record_emails(
+            actions, [_email(100)], alice, "INBOX",
+            valid_item_ids=set(), batch_uids={"100"}, today=TODAY)
+
+    # Neither the first (valid) action nor the email record survived.
+    assert db_module.get_active_items(alice) == []
+    assert db_module.get_processed_uids(alice, "INBOX") == set()
+
+    # The same batch minus the poison action succeeds cleanly (no dupes).
+    counts = db_module.apply_actions_and_record_emails(
+        actions[:1], [_email(100)], alice, "INBOX",
+        valid_item_ids=set(), batch_uids={"100"}, today=TODAY)
+    assert counts["added"] == 1
+    assert db_module.get_processed_uids(alice, "INBOX") == {"100"}
+
+
+def test_valid_empty_actions_record_emails_as_processed(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    counts = db_module.apply_actions_and_record_emails(
+        [], [_email(1), _email(2)], alice, "INBOX",
+        valid_item_ids=set(), batch_uids={"1", "2"}, today=TODAY)
+    assert counts == {"added": 0, "updated": 0, "cancelled": 0, "completed": 0}
+    assert db_module.get_processed_uids(alice, "INBOX") == {"1", "2"}
+
+
+# --------------------------------------------------------------------------
+# Bucket recalculation
+# --------------------------------------------------------------------------
+
+def test_recalculate_buckets_boundaries_legacy_and_updated_at(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+    old_updated = datetime(2020, 1, 2, 3, 4, 5)
+
+    def seed(user, title, due, bucket, status="active"):
+        return clean_db.add_item_raw(
+            user, title, due_bucket=bucket, due_date=due, status=status,
+            updated_at=old_updated)
+
+    cases = [
+        # (title, due_date, stale bucket, expected at TODAY)
+        ("overdue", TODAY - timedelta(days=1), "other", "today"),
+        ("today", TODAY, "this_week", "today"),
+        ("tomorrow", TOMORROW, "this_week", "tomorrow"),
+        ("plus2", TODAY + timedelta(days=2), "other", "this_week"),
+        ("plus7", TODAY + timedelta(days=7), "tomorrow", "this_week"),
+        ("plus8", TODAY + timedelta(days=8), "today", "other"),
+        ("far", TODAY + timedelta(days=60), "today", "other"),
+        # legacy undated: bucket preserved, no date invented
+        ("legacy undated", None, "today", "today"),
+        # new undated (as stored by apply_actions): already 'other'
+        ("new undated", None, "other", "other"),
+    ]
+    ids = {title: seed(alice, title, due, stale) for title, due, stale, _exp in cases}
+    bob_item = seed(bob, "bob dated", TODAY, "other")
+    cancelled = seed(alice, "cancelled dated", TODAY, "other", status="cancelled")
+
+    changed = db_module.recalculate_due_buckets(alice, TODAY)
+
+    expected_changed = sum(
+        1 for _t, _d, stale, exp in cases if exp != stale)
+    assert changed == expected_changed
+    for title, _due, _stale, exp in cases:
+        row = clean_db.get_item(ids[title])
+        assert row["due_bucket"] == exp, title
+        assert row["updated_at"] == old_updated, f"{title} updated_at must not move"
+
+    # Other users' and non-active items are untouched.
+    assert clean_db.get_item(bob_item)["due_bucket"] == "other"
+    assert clean_db.get_item(cancelled)["due_bucket"] == "other"
+
+    # Buckets follow the calendar with no new mail: next day, "tomorrow"
+    # becomes "today" and "plus7" still falls inside this_week (now +6).
+    db_module.recalculate_due_buckets(alice, TODAY + timedelta(days=1))
+    assert clean_db.get_item(ids["tomorrow"])["due_bucket"] == "today"
+    assert clean_db.get_item(ids["plus2"])["due_bucket"] == "tomorrow"
+    assert clean_db.get_item(ids["plus7"])["due_bucket"] == "this_week"
+    assert clean_db.get_item(ids["legacy undated"])["due_bucket"] == "today"
+    # updated_at still pinned for every active alice item.
+    for item_id in ids.values():
+        assert clean_db.get_item(item_id)["updated_at"] == old_updated
+
+
+# --------------------------------------------------------------------------
+# Backfill of NULL-owner rows
+# --------------------------------------------------------------------------
+
+def test_claim_null_user_rows_assigns_all_tables(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+    clean_db.execute("INSERT INTO ai_inbox_emails (user_id, uid, folder) VALUES (NULL, '1', 'INBOX')")
+    clean_db.execute("INSERT INTO ai_inbox_emails (user_id, uid, folder) VALUES (%s, '2', 'INBOX')", (bob,))
+    clean_db.execute("INSERT INTO ai_inbox_items (user_id, title) VALUES (NULL, 'legacy')")
+    clean_db.execute("INSERT INTO ai_inbox_runs (user_id) VALUES (NULL)")
+
+    counts = db_module.claim_null_user_rows(alice)
+
+    assert counts == {"ai_inbox_emails": 1, "ai_inbox_items": 1, "ai_inbox_runs": 1}
+    assert clean_db.query("SELECT user_id FROM ai_inbox_emails ORDER BY uid") == [
+        {"user_id": alice}, {"user_id": bob}]
+    # Idempotent: nothing left to claim.
+    assert db_module.claim_null_user_rows(alice) == {
+        "ai_inbox_emails": 0, "ai_inbox_items": 0, "ai_inbox_runs": 0}
+
+
+# --------------------------------------------------------------------------
+# Worker integration against real DB (IMAP/LLM faked at the seams)
+# --------------------------------------------------------------------------
+
+def _patch_worker_common(clean_db, monkeypatch, fetch_impl):
+    alice = clean_db.seed_user("alice@example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice@example.com")
+    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", False)
+    monkeypatch.setattr(worker, "today_in_timezone", lambda tz=None: TODAY)
+    monkeypatch.setattr(worker.imap_client, "get_lookback_date",
+                        lambda: datetime(2026, 1, 8, tzinfo=timezone.utc))
+    monkeypatch.setattr(worker.imap_client, "fetch_new_emails", fetch_impl)
+    return alice
+
+
+def test_worker_retries_emails_after_llm_outage(clean_db, monkeypatch):
+    state = {"fail": True}
+
+    def fetch(since, exclude_uids=None):
+        exclude = {str(u) for u in (exclude_uids or set())}
+        return [] if "100" in exclude else [_email(100)]
+
+    def fake_llm(items, emails, today=None):
+        if state["fail"]:
+            raise RuntimeError("LLM outage")
+        return [{"op": "add", "title": "Task", "due_date": TOMORROW.isoformat(),
+                 "source_uid": "100"}]
+
+    alice = _patch_worker_common(clean_db, monkeypatch, fetch)
+    monkeypatch.setattr(worker.llm_client, "call_llm", fake_llm)
+
+    worker.run_once()
+    assert db_module.get_processed_uids(alice, "INBOX") == set()
+    assert db_module.get_active_items(alice) == []
+    runs = clean_db.query("SELECT * FROM ai_inbox_runs WHERE user_id = %s", (alice,))
+    assert "LLM outage" in runs[0]["error"]
+
+    state["fail"] = False
+    worker.run_once()
+    assert db_module.get_processed_uids(alice, "INBOX") == {"100"}
+    items = db_module.get_active_items(alice)
+    assert [i["title"] for i in items] == ["Task"]
+    assert items[0]["due_bucket"] == "tomorrow" and items[0]["user_id"] == alice
+
+
+def test_worker_retries_emails_after_invalid_llm_json(clean_db, monkeypatch):
+    def fetch(since, exclude_uids=None):
+        exclude = {str(u) for u in (exclude_uids or set())}
+        return [] if "100" in exclude else [_email(100)]
+
+    alice = _patch_worker_common(clean_db, monkeypatch, fetch)
+    mode = {"bad": True}
+
+    def fake_chat(system_prompt, user_prompt):
+        if mode["bad"]:
+            return "definitely not json"
+        if "triage assistant" in system_prompt:
+            return '["100"]'
+        return '[{"op": "add", "title": "Task", "due_date": null, "source_uid": "100"}]'
+
+    monkeypatch.setattr(llm_client, "_chat", fake_chat)
+
+    worker.run_once()
+    assert db_module.get_processed_uids(alice, "INBOX") == set()
+    runs = clean_db.query("SELECT error FROM ai_inbox_runs WHERE user_id = %s", (alice,))
+    assert runs and "Invalid JSON" in runs[0]["error"]
+
+    mode["bad"] = False
+    worker.run_once()
+    assert db_module.get_processed_uids(alice, "INBOX") == {"100"}
+    assert [i["title"] for i in db_module.get_active_items(alice)] == ["Task"]
+
+
+def test_worker_recalculates_buckets_with_no_new_mail(clean_db, monkeypatch):
+    old_updated = datetime(2020, 5, 6, 7, 8, 9)
+    alice = _patch_worker_common(clean_db, monkeypatch, lambda since, exclude_uids=None: [])
+    item = clean_db.add_item_raw(
+        alice, "Due today but stale bucket", due_bucket="other", due_date=TODAY,
+        updated_at=old_updated)
+
+    worker.run_once()
+
+    row = clean_db.get_item(item)
+    assert row["due_bucket"] == "today"
+    assert row["updated_at"] == old_updated
+
+
+def test_worker_recalculates_buckets_even_when_imap_fails(clean_db, monkeypatch):
+    def boom(since, exclude_uids=None):
+        raise RuntimeError("IMAP down")
+
+    alice = _patch_worker_common(clean_db, monkeypatch, boom)
+    item = clean_db.add_item_raw(
+        alice, "Due tomorrow but stale", due_bucket="other", due_date=TOMORROW)
+
+    worker.run_once()
+
+    assert clean_db.get_item(item)["due_bucket"] == "tomorrow"
+    runs = clean_db.query("SELECT error FROM ai_inbox_runs WHERE user_id = %s", (alice,))
+    assert "IMAP down" in runs[0]["error"]
+
+
+def test_worker_unknown_user_processes_nothing(clean_db, monkeypatch):
+    clean_db.seed_user("alice@example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "ghost@example.com")
+    fetch_calls = []
+    monkeypatch.setattr(
+        worker.imap_client, "fetch_new_emails",
+        lambda *a, **k: fetch_calls.append(1) or [])
+
+    worker.run_once()
+
+    assert fetch_calls == []
+    assert clean_db.query("SELECT * FROM ai_inbox_runs") == []
+    assert clean_db.query("SELECT * FROM ai_inbox_emails") == []
+
+
+def test_backlog_larger_than_max_drains_over_runs(clean_db, monkeypatch, fake_imap):
+    """End-to-end: newest 2 of 5 pre-processed must not strand the rest
+    (real fetch_new_emails + fake IMAPClient + real DB recording)."""
+    alice = clean_db.seed_user("alice@example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice@example.com")
+    monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 2)
+    monkeypatch.setattr(worker, "today_in_timezone", lambda tz=None: TODAY)
+    monkeypatch.setattr(llm_client, "_chat", lambda system, user: "[]")
+
+    fake_imap.reset([1, 2, 3, 4, 5])
+    # Newest two already processed (the old stranded-backlog shape).
+    for uid in ("4", "5"):
+        db_module.record_email(alice, uid, "INBOX", f"Email {uid}", "s@x", None)
+
+    worker.run_once()
+    assert db_module.get_processed_uids(alice, "INBOX") == {"4", "5", "1", "2"}  # oldest first
+    worker.run_once()
+    assert db_module.get_processed_uids(alice, "INBOX") == {"1", "2", "3", "4", "5"}
+    worker.run_once()  # nothing left; still a clean successful run
+    runs = clean_db.query(
+        "SELECT error FROM ai_inbox_runs WHERE user_id = %s ORDER BY id", (alice,))
+    assert len(runs) == 3 and all(r["error"] is None for r in runs)
+
+
+def test_get_last_run_info_scoped(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+    clean_db.execute(
+        "INSERT INTO ai_inbox_runs (user_id, started_at, finished_at, emails_processed, error) "
+        "VALUES (%s, '2026-01-01 00:00:00', '2026-01-01 00:01:00', 3, 'alice err')", (alice,))
+    clean_db.execute(
+        "INSERT INTO ai_inbox_runs (user_id, started_at, finished_at, emails_processed, error) "
+        "VALUES (%s, '2026-01-02 00:00:00', '2026-01-02 00:01:00', 5, NULL)", (bob,))
+
+    assert db_module.get_last_run_info(alice)["emails_processed"] == 3
+    assert db_module.get_last_run_info(bob)["emails_processed"] == 5

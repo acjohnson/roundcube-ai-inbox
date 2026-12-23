@@ -17,6 +17,19 @@ data:
   LLM_RETRY_DELAY: "15"
   DB_HOST: "roundcube"
   DB_PORT: "3306"
+  # Roundcube user ownership: ROUNDCUBE_USER defaults to IMAP_USER (from the
+  # secret) when unset/empty -- set it here only if it differs from the IMAP
+  # login. ROUNDCUBE_MAIL_HOST optionally narrows the users-table match;
+  # ROUNDCUBE_DB_PREFIX prefixes only the `users` table (ai_inbox_* tables
+  # are always unprefixed). One worker instance per mailbox/user.
+  ROUNDCUBE_USER: ""
+  ROUNDCUBE_MAIL_HOST: ""
+  ROUNDCUBE_DB_PREFIX: ""
+  # Set to "true" only for a one-off upgrade backfill of NULL-owner rows
+  # (see README "Upgrading"); normally leave "false".
+  BACKFILL_NULL_USER_ROWS: "false"
+  # IANA timezone defining "today" for due dates, e.g. "America/Chicago".
+  TIMEZONE: "UTC"
   LOOKBACK_DAYS: "7"
   POLL_INTERVAL: "900"
   MAX_EMAILS_PER_RUN: "50"
