@@ -14,11 +14,14 @@ IMAP ──► Python Worker ──► LLM (llama.cpp)
 The worker runs in a loop (default: every 15 minutes), serving **one mailbox**:
 
 1. Resolves which Roundcube user (`users.user_id`) this mailbox belongs to
-2. Recalculates `due_bucket` from stored `due_date`s (so "today"/"tomorrow" never go stale)
-3. Fetches the oldest not-yet-processed emails (a backlog drains over several runs), searching in ascending UID windows from the newest processed UID so folders with hundreds of thousands of messages stay within IMAP response limits
-4. Sends new emails + this user's current items to the LLM
-5. LLM returns JSON actions (add/update/cancel/complete) with `due_date`s; the worker computes `due_bucket`s in code
-6. Applies the actions **and** records the emails as processed in a single database transaction — if the LLM or applying actions fails, nothing is recorded and the same emails are retried next cycle
+2. Chooses the timezone that defines "today" (see "Timezone" below)
+3. Claims pre-existing NULL-owner rows when that's provably safe (automatic backfill, see "Upgrading") — before reading processed UIDs, so claimed emails aren't processed again
+4. Once a day, prunes aged-out rows (retention, see "Database tables")
+5. Recalculates `due_bucket` from stored `due_date`s (so "today"/"tomorrow" never go stale)
+6. Fetches the oldest not-yet-processed emails above the newest processed UID — new arrivals (a backlog drains over several runs), searching in ascending UID windows so folders with hundreds of thousands of messages stay within IMAP response limits
+7. Sends new emails + this user's current items to the LLM
+8. LLM returns JSON actions (add/update/cancel/complete) with `due_date`s; the worker computes `due_bucket`s in code
+9. Applies the actions **and** records the emails as processed in a single database transaction — if the LLM or applying actions fails, nothing is recorded and the same emails are retried next cycle
 
 ## Serving several users
 
@@ -109,6 +112,7 @@ Merge the `ai-inbox` service from `docker-compose.yml` into your existing compos
 | `DB_NAME` | `roundcubemail` | Database name (also holds Roundcube's `users` table) |
 | `DB_USER` | `roundcube` | DB user |
 | `DB_PASSWORD` | — | DB password |
+| `BUILD_COMMIT` | *(baked at build)* | Build identification logged at startup (`Build: <short-hash>`). Normally set from the git SHA at image build time (see "Build the image"); a runtime value overrides it |
 | `ROUNDCUBE_USER` | `IMAP_USER` | Username matched against `users.username` to resolve this worker's `user_id`. Set only if it differs from the IMAP login. If the exact name matches nothing, a bare local part (e.g. `alice`) is matched against `alice@<domain>` rows and a full address against the bare local part — but only when exactly one such row exists |
 | `ROUNDCUBE_MAIL_HOST` | *(unset)* | Optional: also match `users.mail_host`. Only needed if a username is ambiguous |
 | `ROUNDCUBE_DB_PREFIX` | *(empty)* | Optional prefix for the Roundcube `users` table only (e.g. `rc_`). The `ai_inbox_*` tables are always unprefixed |
@@ -169,10 +173,10 @@ variable to `0` to disable pruning for that table. Unclaimed NULL-owner
 rows are never pruned.
 
 The plugin (separate repo) reads `due_bucket`, so the worker keeps it
-correct: it is computed in code from `due_date` relative to today in
-`TIMEZONE` (overdue/today → `today`, tomorrow → `tomorrow`, up to 7 days
-→ `this_week`, otherwise `other`) and refreshed every cycle without
-touching `updated_at`.
+correct: it is computed in code from `due_date` relative to today in the
+chosen timezone (see "Timezone"; overdue/today → `today`, tomorrow →
+`tomorrow`, up to 7 days → `this_week`, otherwise `other`) and refreshed
+every cycle without touching `updated_at`.
 
 Items that predate `due_date` have `due_date = NULL` and keep whatever
 bucket they already had — the worker never invents a date for them, and
@@ -233,6 +237,6 @@ MariaDB: locally, point them at one with `TEST_DB_HOST`, `TEST_DB_PORT`,
 the `ai_inbox_*` and `users` tables in it). Without a reachable MariaDB
 the DB tests are **skipped** (say so in your change description if that
 happens). GitHub Actions (`.github/workflows/ci.yml`) runs the full suite
-against a MariaDB service container and also builds the Docker image to
-verify `zoneinfo`/`TIMEZONE` works in `python:3.12-slim` (via the
-`tzdata` pip package).
+against a MariaDB service container and also builds the Docker image
+(stamped with the build commit) to verify `zoneinfo`/`TIMEZONE` works in
+`python:3.12-slim` (via the `tzdata` pip package).
