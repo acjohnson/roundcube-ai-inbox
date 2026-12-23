@@ -156,7 +156,8 @@ def clean_db(mariadb_available, monkeypatch):
         try:
             with c.cursor(pymysql.cursors.DictCursor) as cur:
                 cur.execute(sql, params)
-                return cur.fetchall()
+                # PyMySQL returns () (not []) for an empty result set.
+                return list(cur.fetchall())
         finally:
             c.close()
 

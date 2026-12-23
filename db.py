@@ -474,7 +474,9 @@ def get_active_items(user_id):
                ORDER BY due_date IS NULL ASC, due_date ASC, updated_at DESC, id ASC""",
             (user_id,),
         )
-        items = cur.fetchall()
+        # PyMySQL fetchall() returns () for an empty result set and a list
+        # otherwise; normalise to list for a consistent return type.
+        items = list(cur.fetchall())
     finally:
         cur.close()
         conn.close()
