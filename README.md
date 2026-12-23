@@ -39,6 +39,15 @@ the worker processes no mail that cycle, logs why, and retries next cycle.
 Set `ROUNDCUBE_MAIL_HOST` if the same username exists for several mail
 hosts and needs disambiguating.
 
+One wrinkle: Roundcube stores `users.username` as the login name resolved
+at first login — often the full email address even when your IMAP login is
+the bare local part (e.g. `alice` vs `alice@mail.example.com`). When the
+exact configured username matches nothing, the worker therefore also tries
+the other form (bare → `alice@%`, full address → bare local part) and uses
+it only if exactly one row matches; the inferred username is logged. If
+several rows match, it logs the candidates — set `ROUNDCUBE_USER` to the
+full stored username and/or `ROUNDCUBE_MAIL_HOST` to disambiguate.
+
 ## Timezone
 
 "Today" — used for due buckets and in the LLM prompt — is defined by a
@@ -91,7 +100,7 @@ Merge the `ai-inbox` service from `docker-compose.yml` into your existing compos
 | `DB_NAME` | `roundcubemail` | Database name (also holds Roundcube's `users` table) |
 | `DB_USER` | `roundcube` | DB user |
 | `DB_PASSWORD` | — | DB password |
-| `ROUNDCUBE_USER` | `IMAP_USER` | Username matched against `users.username` to resolve this worker's `user_id`. Set only if it differs from the IMAP login |
+| `ROUNDCUBE_USER` | `IMAP_USER` | Username matched against `users.username` to resolve this worker's `user_id`. Set only if it differs from the IMAP login. If the exact name matches nothing, a bare local part (e.g. `alice`) is matched against `alice@<domain>` rows and a full address against the bare local part — but only when exactly one such row exists |
 | `ROUNDCUBE_MAIL_HOST` | *(unset)* | Optional: also match `users.mail_host`. Only needed if a username is ambiguous |
 | `ROUNDCUBE_DB_PREFIX` | *(empty)* | Optional prefix for the Roundcube `users` table only (e.g. `rc_`). The `ai_inbox_*` tables are always unprefixed |
 | `BACKFILL_NULL_USER_ROWS` | `auto` | How to handle pre-existing `user_id IS NULL` rows. `auto` (default): claim them only when provably this mailbox's (single Roundcube user, or stored emails match this mailbox's headers) — see "Upgrading". `true`: always assign them to this worker's user. `false`: never |

@@ -198,6 +198,138 @@ def test_resolve_with_db_prefix(clean_db, monkeypatch):
         db_module.resolve_roundcube_user_id()
 
 
+def test_resolve_bare_username_infers_domain_from_db(clean_db, monkeypatch):
+    # IMAP_USER is the bare local part, but Roundcube stored the full
+    # email address as users.username: infer the domain from the DB.
+    alice = clean_db.seed_user("alice@mail.example.com", "mail.example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice")
+    monkeypatch.setattr(Config, "ROUNDCUBE_MAIL_HOST", "")
+    assert db_module.resolve_roundcube_user_id() == alice
+
+
+def test_resolve_bare_username_multiple_domains_is_ambiguous(clean_db, monkeypatch):
+    clean_db.seed_user("alice@a.example.com", "a.example.com")
+    clean_db.seed_user("alice@b.example.com", "b.example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice")
+    monkeypatch.setattr(Config, "ROUNDCUBE_MAIL_HOST", "")
+    assert db_module.resolve_roundcube_user_id() is None  # do not guess
+
+
+def test_resolve_bare_username_inference_narrowed_by_mail_host(clean_db, monkeypatch):
+    clean_db.seed_user("alice@a.example.com", "a.example.com")
+    bob = clean_db.seed_user("alice@b.example.com", "b.example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice")
+    monkeypatch.setattr(Config, "ROUNDCUBE_MAIL_HOST", "b.example.com")
+    assert db_module.resolve_roundcube_user_id() == bob
+
+
+def test_resolve_exact_bare_wins_over_domain_rows(clean_db, monkeypatch):
+    bare = clean_db.seed_user("alice", "mail.example.com")
+    clean_db.seed_user("alice@mail.example.com", "mail.example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice")
+    monkeypatch.setattr(Config, "ROUNDCUBE_MAIL_HOST", "")
+    assert db_module.resolve_roundcube_user_id() == bare
+
+
+def test_resolve_full_username_infers_bare_stored_username(clean_db, monkeypatch):
+    alice = clean_db.seed_user("alice", "mail.example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice@mail.example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_MAIL_HOST", "")
+    assert db_module.resolve_roundcube_user_id() == alice
+
+
+def test_resolve_bare_username_no_match_anywhere(clean_db, monkeypatch):
+    clean_db.seed_user("alice@mail.example.com")
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", "bob")
+    monkeypatch.setattr(Config, "ROUNDCUBE_MAIL_HOST", "")
+    assert db_module.resolve_roundcube_user_id() is None
+
+
+class _FakeResolveCursor:
+    """Serves queued fetchall() results, one per query, recording calls."""
+
+    def __init__(self, results):
+        self._results = list(results)
+        self.calls = []
+
+    def execute(self, sql, params=None):
+        self.calls.append((sql, list(params or [])))
+
+    def fetchall(self):
+        return self._results.pop(0)
+
+    def close(self):
+        pass
+
+
+class _FakeResolveConn:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def cursor(self):
+        return self._cursor
+
+    def close(self):
+        pass
+
+
+def _fake_resolve(monkeypatch, configured, results, mail_host=""):
+    cursor = _FakeResolveCursor(results)
+    monkeypatch.setattr(db_module, "get_connection", lambda: _FakeResolveConn(cursor))
+    monkeypatch.setattr(Config, "ROUNDCUBE_USER", configured)
+    monkeypatch.setattr(Config, "ROUNDCUBE_MAIL_HOST", mail_host)
+    return cursor
+
+
+def test_resolve_exact_match_short_circuits_inference(monkeypatch):
+    cursor = _fake_resolve(monkeypatch, "alice",
+                           [[{"user_id": 3, "username": "alice"}]])
+    assert db_module.resolve_roundcube_user_id() == 3
+    assert len(cursor.calls) == 1  # inference query never runs
+
+
+def test_resolve_bare_infers_domain_with_fake_db(monkeypatch):
+    cursor = _fake_resolve(monkeypatch, "alice", [
+        [],
+        [{"user_id": 7, "username": "alice@mail.example.com"}],
+    ])
+    assert db_module.resolve_roundcube_user_id() == 7
+    assert len(cursor.calls) == 2
+    # Tier 2 anchors on the local part plus '@' via LEFT(), not LIKE, so
+    # wildcards in a username cannot widen the match.
+    assert "LEFT(username" in cursor.calls[1][0]
+    assert cursor.calls[1][1] == [len("alice@"), "alice@"]
+
+
+def test_resolve_full_infers_bare_with_fake_db(monkeypatch):
+    cursor = _fake_resolve(monkeypatch, "alice@mail.example.com", [
+        [],
+        [{"user_id": 9, "username": "alice"}],
+    ])
+    assert db_module.resolve_roundcube_user_id() == 9
+    assert cursor.calls[1][1] == ["alice"]
+
+
+def test_resolve_inference_ambiguous_and_missing_with_fake_db(monkeypatch):
+    _fake_resolve(monkeypatch, "alice", [
+        [],
+        [{"user_id": 1, "username": "alice@a.example.com"},
+         {"user_id": 2, "username": "alice@b.example.com"}],
+    ])
+    assert db_module.resolve_roundcube_user_id() is None
+
+    _fake_resolve(monkeypatch, "alice", [[], []])
+    assert db_module.resolve_roundcube_user_id() is None
+
+    # mail_host narrowing applies to the inference query too.
+    cursor = _fake_resolve(monkeypatch, "alice", [
+        [],
+        [{"user_id": 5, "username": "alice@b.example.com"}],
+    ], mail_host="b.example.com")
+    assert db_module.resolve_roundcube_user_id() == 5
+    assert cursor.calls[1][1] == [len("alice@"), "alice@", "b.example.com"]
+
+
 # --------------------------------------------------------------------------
 # Per-user isolation
 # --------------------------------------------------------------------------
