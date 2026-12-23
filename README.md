@@ -15,7 +15,7 @@ The worker runs in a loop (default: every 15 minutes), serving **one mailbox**:
 
 1. Resolves which Roundcube user (`users.user_id`) this mailbox belongs to
 2. Recalculates `due_bucket` from stored `due_date`s (so "today"/"tomorrow" never go stale)
-3. Fetches the oldest not-yet-processed emails (a backlog drains over several runs)
+3. Fetches the oldest not-yet-processed emails (a backlog drains over several runs), searching in ascending UID windows from the baseline so folders with hundreds of thousands of messages stay within IMAP response limits
 4. Sends new emails + this user's current items to the LLM
 5. LLM returns JSON actions (add/update/cancel/complete) with `due_date`s; the worker computes `due_bucket`s in code
 6. Applies the actions **and** records the emails as processed in a single database transaction — if the LLM or applying actions fails, nothing is recorded and the same emails are retried next cycle

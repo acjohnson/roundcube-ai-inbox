@@ -1,3 +1,4 @@
+import imaplib
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -8,6 +9,14 @@ from bs4 import BeautifulSoup
 from config import Config
 
 log = logging.getLogger(__name__)
+
+# imaplib caps any single response line at 1MB (_MAXLINE). A SEARCH over a
+# very large folder returns every UID on one untagged line, blowing past
+# that almost immediately. Raise the cap as a safety net (the post-baseline
+# fetch below additionally searches in UID windows, so its SEARCH
+# responses stay small regardless of folder size).
+if getattr(imaplib, "_MAXLINE", 0) < 16_000_000:
+    imaplib._MAXLINE = 16_000_000
 
 
 def connect():
@@ -26,6 +35,67 @@ def _uid_as_int(uid):
         return None
 
 
+_UID_WINDOW = 10000  # UIDs per SEARCH window in the post-baseline fetch
+
+
+def _sorted_uids(uids):
+    """UIDs ascending numerically; non-numeric UIDs (should not happen in
+    IMAP) fall back to string order so they are never silently dropped."""
+    try:
+        return sorted(uids, key=lambda u: int(u))
+    except (TypeError, ValueError):
+        return sorted(uids, key=lambda u: str(u))
+
+
+def _folder_uidnext(client):
+    """UIDNEXT of the selected folder (first UID never yet assigned), or
+    0 when the server will not report it."""
+    try:
+        status = client.folder_status(Config.IMAP_FOLDER, ["UIDNEXT"])
+    except Exception:
+        log.warning("Could not read folder UIDNEXT", exc_info=True)
+        return 0
+    if not hasattr(status, "get"):
+        return 0
+    for key in ("UIDNEXT", b"UIDNEXT"):
+        value = status.get(key)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
+def _oldest_eligible_uids_windowed(client, eligible, baseline_uid, limit):
+    """Oldest eligible UIDs via ascending UID-window searches.
+
+    Windows run from the baseline UID up to UIDNEXT-1 and stop as soon as
+    ``limit`` eligible UIDs are collected, so each SEARCH response is a
+    small untagged line even in folders with hundreds of thousands of
+    messages (a single SEARCH ALL returns every UID on one line and
+    exceeds imaplib's line limit there). Empty windows inside the folder
+    are simply skipped -- UIDNEXT, not emptiness, ends the scan.
+
+    Returns the UID list (possibly empty), or None when UIDNEXT is
+    unavailable and the caller should fall back to SEARCH ALL.
+    """
+    uidnext = _folder_uidnext(client)
+    if not uidnext:
+        return None
+    found = []
+    lo = baseline_uid if baseline_uid is not None else 1
+    while lo < uidnext and len(found) < limit:
+        hi = min(lo + _UID_WINDOW - 1, uidnext - 1)
+        for uid in _sorted_uids(client.search(["UID", f"{lo}:{hi}"])):
+            if eligible(uid):
+                found.append(uid)
+                if len(found) >= limit:
+                    break
+        lo = hi + 1
+    return found
+
+
 def fetch_new_emails(since_date, exclude_uids=None):
     """Fetch up to MAX_EMAILS_PER_RUN oldest not-yet-processed emails.
 
@@ -38,12 +108,15 @@ def fetch_new_emails(since_date, exclude_uids=None):
     The lookback window is only a *first-run baseline*. With no processed
     mail yet for this user we search ``SINCE since_date`` so a brand-new
     worker does not import the folder's entire history. Once this user has
-    processed mail, we instead search ALL UIDs and exclude anything older
-    than the oldest processed UID (the baseline): post-baseline mail is
-    then fetched oldest-first regardless of its age, so a backlog that
-    aged past LOOKBACK_DAYS during an outage is *not* stranded by a date
-    cutoff. Pre-baseline UIDs (predating the first-run window) remain
-    permanently out of scope, as originally intended by LOOKBACK_DAYS.
+    processed mail, we instead walk UID windows upward from the oldest
+    processed UID (the baseline) to UIDNEXT, excluding anything older:
+    post-baseline mail is then fetched oldest-first regardless of its age,
+    so a backlog that aged past LOOKBACK_DAYS during an outage is *not*
+    stranded by a date cutoff. Pre-baseline UIDs (predating the first-run
+    window) remain permanently out of scope, as originally intended by
+    LOOKBACK_DAYS. Windowed search (stopping at the limit) keeps every
+    SEARCH response small even in folders with hundreds of thousands of
+    messages, where one SEARCH ALL line would exceed imaplib's limits.
     Returns list of email dicts in ascending UID (oldest-first) order.
     """
     client = connect()
@@ -51,22 +124,6 @@ def fetch_new_emails(since_date, exclude_uids=None):
         exclude = {str(uid) for uid in (exclude_uids or set())}
         exclude_ints = [n for n in (_uid_as_int(u) for u in exclude) if n is not None]
         baseline_uid = min(exclude_ints) if exclude_ints else None
-
-        if baseline_uid is not None or since_date is None:
-            criteria = ["ALL"]
-        else:
-            criteria = ["SINCE", since_date.strftime("%d-%b-%Y")]
-
-        uids = client.search(criteria)
-        if not uids:
-            return []
-
-        # IMAP UIDs are ascending ints; sort numerically so "oldest first"
-        # does not depend on server/client ordering quirks.
-        try:
-            ordered = sorted(uids, key=lambda u: int(u))
-        except (TypeError, ValueError):
-            ordered = sorted(uids, key=lambda u: str(u))
 
         def _eligible(uid):
             if str(uid) in exclude:
@@ -78,8 +135,27 @@ def fetch_new_emails(since_date, exclude_uids=None):
                 return uid_int is None or uid_int >= baseline_uid
             return True
 
-        candidates = [uid for uid in ordered if _eligible(uid)]
-        uids = candidates[: Config.MAX_EMAILS_PER_RUN]
+        limit = Config.MAX_EMAILS_PER_RUN
+        if baseline_uid is not None or since_date is None:
+            # Post-baseline: ascending UID windows from the baseline to
+            # UIDNEXT, stopping at the limit (see
+            # _oldest_eligible_uids_windowed). SEARCH ALL would return
+            # every UID on one line -- fatal in very large folders.
+            uids = _oldest_eligible_uids_windowed(client, _eligible, baseline_uid, limit)
+            if uids is None:
+                log.warning(
+                    "Folder UIDNEXT unavailable; falling back to SEARCH ALL "
+                    "(slow, and gigantic in very large folders)"
+                )
+                uids = [u for u in _sorted_uids(client.search(["ALL"])) if _eligible(u)][:limit]
+        elif since_date is not None:
+            found = client.search(["SINCE", since_date.strftime("%d-%b-%Y")])
+            uids = [u for u in _sorted_uids(found) if _eligible(u)][:limit]
+        else:  # pragma: no cover - handled by the branches above
+            uids = []
+
+        if not uids:
+            return []
 
         emails = []
         for uid in uids:

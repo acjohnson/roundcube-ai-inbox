@@ -199,6 +199,7 @@ class FakeIMAPClient:
     fetch_calls = []  # (uids, parts) per fetch() call
     select_calls = []  # (folder, readonly) per select_folder() call
     since_min_uid = 0  # SINCE searches only return UIDs >= this (fake server dates)
+    folder_status_error = None  # when set, folder_status() raises it
 
     @classmethod
     def reset(cls, uids):
@@ -208,6 +209,7 @@ class FakeIMAPClient:
         cls.fetch_calls = []
         cls.select_calls = []
         cls.since_min_uid = 0
+        cls.folder_status_error = None
 
     def __init__(self, host, port, ssl=True):
         self.host, self.port, self.ssl = host, port, ssl
@@ -221,9 +223,26 @@ class FakeIMAPClient:
 
     def search(self, criteria):
         type(self).search_calls.append(criteria)
+        if criteria and criteria[0] == "UID" and len(criteria) > 1:
+            lo_s, _, hi_s = str(criteria[1]).partition(":")
+            lo = int(lo_s) if lo_s.isdigit() else 1
+            hi = int(hi_s) if hi_s.isdigit() else None
+            return [u for u in type(self).uids
+                    if int(u) >= lo and (hi is None or int(u) <= hi)]
         if "SINCE" in criteria:
             return [u for u in type(self).uids if int(u) >= type(self).since_min_uid]
         return list(type(self).uids)
+
+    def folder_status(self, folder, what=None):
+        if type(self).folder_status_error is not None:
+            raise type(self).folder_status_error
+        available = {
+            "UIDNEXT": (max(int(u) for u in type(self).uids) + 1) if type(self).uids else 1,
+            "MESSAGES": len(type(self).uids),
+        }
+        if what:
+            return {k: available[k] for k in what if k in available}
+        return available
 
     def fetch(self, uids, parts):
         type(self).fetch_calls.append((list(uids), list(parts)))

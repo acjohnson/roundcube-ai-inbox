@@ -1198,3 +1198,26 @@ def test_auto_backfill_duplicate_null_row_deleted(clean_db, monkeypatch):
         "SELECT uid, subject FROM ai_inbox_emails WHERE user_id=%s ORDER BY uid", (alice,))
     assert [(r["uid"], r["subject"]) for r in rows] == [
         ("100", "Alice original"), ("101", "Subject 101")]
+
+
+def test_finish_run_truncates_long_error(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    run_id = db_module.start_run(alice)
+    # e.g. an IMAP abort embedding a huge SEARCH response: 50k chars must
+    # not overflow the TEXT column (DataError 1406) and lose the run row.
+    db_module.finish_run(run_id, 0, {}, error="x" * 50000, user_id=alice)
+    row = clean_db.query(
+        "SELECT error, finished_at FROM ai_inbox_runs WHERE id=%s", (run_id,))[0]
+    assert row["finished_at"] is not None
+    assert len(row["error"]) == db_module._MAX_RUN_ERROR_CHARS + len(" [truncated]")
+    assert row["error"].endswith("[truncated]")
+
+
+def test_init_db_widens_narrow_run_error_column(clean_db):
+    clean_db.execute("ALTER TABLE ai_inbox_runs MODIFY COLUMN error VARCHAR(255)")
+    db_module.init_db()
+    rows = clean_db.query(
+        "SELECT COLUMN_TYPE AS ct FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ai_inbox_runs' "
+        "AND COLUMN_NAME = 'error'")
+    assert rows[0]["ct"] == "text"

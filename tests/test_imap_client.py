@@ -45,7 +45,9 @@ def test_aged_out_backlog_not_stranded_by_lookback(fake_imap, monkeypatch):
 
     emails = imap_client.fetch_new_emails(SINCE, exclude_uids={"1", "2", "3"})
 
-    assert fake_imap.search_calls == [["ALL"]]
+    # Post-baseline search walks UID windows from the baseline (1) up to
+    # UIDNEXT-1 (10) instead of one giant SEARCH ALL.
+    assert fake_imap.search_calls == [["UID", "1:10"]]
     assert _uids(emails) == ["4", "5", "6", "7", "8"]  # aged backlog, oldest first
 
 
@@ -61,6 +63,44 @@ def test_first_run_uses_lookback_window_as_baseline(fake_imap, monkeypatch):
 
     assert fake_imap.search_calls[0][0] == "SINCE"
     assert _uids(emails) == ["8", "9", "10"]
+
+
+def test_windowed_search_stops_at_limit(fake_imap, monkeypatch):
+    """Windows ascend from the baseline and stop once MAX is collected --
+    no need to scan the rest of a huge folder."""
+    monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 3)
+    monkeypatch.setattr(imap_client, "_UID_WINDOW", 4)
+    fake_imap.reset(list(range(1, 21)))
+
+    emails = imap_client.fetch_new_emails(SINCE, exclude_uids={"2"})
+
+    assert _uids(emails) == ["3", "4", "5"]
+    assert fake_imap.search_calls == [["UID", "2:5"]]  # first window only
+
+
+def test_windowed_search_skips_empty_windows(fake_imap, monkeypatch):
+    """An entirely deleted UID range must not end the scan: windows run
+    to UIDNEXT, so mail beyond the gap is still found."""
+    monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 10)
+    monkeypatch.setattr(imap_client, "_UID_WINDOW", 4)
+    fake_imap.reset([1, 2, 90, 91])
+
+    emails = imap_client.fetch_new_emails(SINCE, exclude_uids={"1"})
+
+    assert _uids(emails) == ["2", "90", "91"]
+    assert fake_imap.search_calls[0] == ["UID", "1:4"]
+    assert ["UID", "89:91"] in fake_imap.search_calls  # gap windows searched past
+
+
+def test_windowed_search_falls_back_to_all_without_uidnext(fake_imap, monkeypatch):
+    monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 10)
+    fake_imap.reset([1, 2, 3, 4, 5])
+    fake_imap.folder_status_error = RuntimeError("STATUS unsupported")
+
+    emails = imap_client.fetch_new_emails(SINCE, exclude_uids={"1"})
+
+    assert _uids(emails) == ["2", "3", "4", "5"]
+    assert fake_imap.search_calls == [["ALL"]]
 
 
 def test_pre_baseline_uids_stay_out_of_scope(fake_imap, monkeypatch):

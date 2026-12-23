@@ -205,6 +205,26 @@ def _add_index_if_missing(cur, table, index_name, columns):
     return True
 
 
+def _ensure_run_error_text(cur):
+    """Widen ai_inbox_runs.error to TEXT if a legacy install has it narrower.
+
+    Run errors can embed whole IMAP responses, so the column must hold
+    long strings; finish_run also truncates, but a VARCHAR(255) legacy
+    column would reject even a truncated message. Checked before ALTER,
+    like the other migrations.
+    """
+    cur.execute(
+        "SELECT COLUMN_TYPE AS ct FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'ai_inbox_runs' "
+        "AND COLUMN_NAME = 'error'",
+        (Config.DB_NAME,),
+    )
+    row = cur.fetchone()
+    if row and str(row["ct"]).lower() != "text":
+        cur.execute("ALTER TABLE ai_inbox_runs MODIFY COLUMN error TEXT")
+        log.info("Migration: widened ai_inbox_runs.error to TEXT (was %s)", row["ct"])
+
+
 def init_db():
     """Create tables if they don't exist; migrate existing ones in place.
 
@@ -269,6 +289,7 @@ def init_db():
         _add_column_if_missing(
             cur, "ai_inbox_items", "source_folder", "VARCHAR(255) DEFAULT 'INBOX' AFTER source_uid"
         )
+        _ensure_run_error_text(cur)
 
         # --- ai_inbox_emails unique key: (uid, folder) -> (user_id, uid, folder) ---
         # Must run after user_id exists. Pre-existing rows all have
@@ -939,7 +960,16 @@ def start_run(user_id):
         conn.close()
 
 
+# ai_inbox_runs.error is TEXT (64KB); keep stored errors well under that
+# even when an exception message embeds a whole IMAP response.
+_MAX_RUN_ERROR_CHARS = 8000
+
+
 def finish_run(run_id, emails_processed, counts, error=None, *, user_id):
+    if error:
+        error = str(error)
+        if len(error) > _MAX_RUN_ERROR_CHARS:
+            error = error[:_MAX_RUN_ERROR_CHARS] + " [truncated]"
     conn = get_connection()
     cur = conn.cursor()
     try:
