@@ -1,0 +1,5 @@
+imapclient>=3.0
+pymysql>=1.1
+requests>=2.31
+beautifulsoup4>=4.12
+lxml>=5.0

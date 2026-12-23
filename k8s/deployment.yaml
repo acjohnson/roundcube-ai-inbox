@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-inbox
+  namespace: roundcube
+  labels:
+    app: ai-inbox
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ai-inbox
+  template:
+    metadata:
+      labels:
+        app: ai-inbox
+    spec:
+      imagePullSecrets:
+        - name: regcred
+      containers:
+        - name: ai-inbox
+          image: registry.example.com/ai-inbox:latest
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef:
+                name: ai-inbox
+            - secretRef:
+                name: ai-inbox
+          env:
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: roundcube-mysql-secret
+                  key: MYSQL_DATABASE
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: roundcube-mysql-secret
+                  key: MYSQL_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: roundcube-mysql-secret
+                  key: MYSQL_PASSWORD
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      restartPolicy: Always
