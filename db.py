@@ -1,8 +1,12 @@
 import logging
+import queue
 import re
+import threading
+import time
 
 import pymysql
 import pymysql.cursors
+from pymysql.err import OperationalError
 
 from config import Config
 from due_dates import compute_due_bucket, parse_due_date
@@ -21,17 +25,143 @@ _EMAILS_OLD_UNIQUE = "uq_uid_folder"
 _EMAILS_NEW_UNIQUE = "uq_user_uid_folder"
 
 
+# --- Connection pooling + retry -------------------------------------------
+# The worker is single-threaded and sequential, but it opens a connection
+# for almost every query; pooling avoids a TCP/auth handshake per query.
+# A pooled connection is only reused after rollback() on release (so no
+# transaction/snapshot leaks between operations) and ping(reconnect=True)
+# on checkout (so a connection killed by a server restart/timeout is
+# discarded and replaced). Physical connects retry transient
+# OperationalErrors with exponential backoff.
+_CONNECT_MAX_ATTEMPTS = 3
+_CONNECT_RETRY_DELAY = 1.0  # base seconds, doubles each attempt
+_POOL_MAX_IDLE = 4
+_pool_lock = threading.Lock()
+_pools = {}  # pool key -> queue.Queue of idle physical connections
+
+
+def _pool_key():
+    # Includes the password so changing credentials never reuses a stale
+    # pool; the key is only held in memory and never logged.
+    return (Config.DB_HOST, Config.DB_PORT, Config.DB_NAME,
+            Config.DB_USER, Config.DB_PASSWORD)
+
+
+def _pool_for(key):
+    with _pool_lock:
+        pool = _pools.get(key)
+        if pool is None:
+            pool = queue.Queue(maxsize=_POOL_MAX_IDLE)
+            _pools[key] = pool
+        return pool
+
+
+def _discard(conn):
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _release(conn, pool):
+    try:
+        conn.rollback()
+    except Exception:
+        _discard(conn)
+        return
+    try:
+        pool.put_nowait(conn)
+    except queue.Full:
+        _discard(conn)
+
+
+class _PooledConnection:
+    """Wrapper whose close() returns the connection to the pool."""
+
+    __slots__ = ("_conn", "_pool", "_closed")
+
+    def __init__(self, conn, pool):
+        self._conn = conn
+        self._pool = pool
+        self._closed = False
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        _release(self._conn, self._pool)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _new_connection():
+    last_error = None
+    for attempt in range(1, _CONNECT_MAX_ATTEMPTS + 1):
+        try:
+            return pymysql.connect(
+                host=Config.DB_HOST,
+                port=Config.DB_PORT,
+                database=Config.DB_NAME,
+                user=Config.DB_USER,
+                password=Config.DB_PASSWORD,
+                charset="utf8mb4",
+                cursorclass=pymysql.cursors.DictCursor,
+                autocommit=False,
+            )
+        except OperationalError as e:
+            last_error = e
+            if attempt < _CONNECT_MAX_ATTEMPTS:
+                delay = _CONNECT_RETRY_DELAY * (2 ** (attempt - 1))
+                log.warning("Database connection attempt %d/%d failed: %s. "
+                            "Retrying in %ss...", attempt, _CONNECT_MAX_ATTEMPTS, e, delay)
+                time.sleep(delay)
+    raise last_error
+
+
 def get_connection():
-    return pymysql.connect(
-        host=Config.DB_HOST,
-        port=Config.DB_PORT,
-        database=Config.DB_NAME,
-        user=Config.DB_USER,
-        password=Config.DB_PASSWORD,
-        charset="utf8mb4",
-        cursorclass=pymysql.cursors.DictCursor,
-        autocommit=False,
-    )
+    pool = _pool_for(_pool_key())
+    while True:
+        try:
+            conn = pool.get_nowait()
+        except queue.Empty:
+            return _PooledConnection(_new_connection(), pool)
+        try:
+            conn.ping(reconnect=True)
+            return _PooledConnection(conn, pool)
+        except Exception as e:
+            log.warning("Discarding stale pooled DB connection (%s); "
+                        "opening a fresh one", e)
+            _discard(conn)
+
+
+def _reset_connection_pool():
+    """Close all pooled connections. For tests."""
+    with _pool_lock:
+        pools = list(_pools.values())
+        _pools.clear()
+    for pool in pools:
+        while True:
+            try:
+                _discard(pool.get_nowait())
+            except queue.Empty:
+                break
 
 
 # --------------------------------------------------------------------------
@@ -327,7 +457,12 @@ def record_email(user_id, uid, folder, subject, sender, date):
 
 
 def get_active_items(user_id):
-    """This user's active items only -- never another user's."""
+    """This user's active items only -- never another user's.
+
+    Ordered by due_date (dated items first, soonest first; undated items
+    last) rather than alphabetically by due_bucket, so the LLM prompt
+    reads chronologically. Ties fall back to most-recently-updated.
+    """
     conn = get_connection()
     cur = conn.cursor()
     try:
@@ -336,7 +471,7 @@ def get_active_items(user_id):
                       source_uid, source_folder, source_subject, created_at, updated_at
                FROM ai_inbox_items
                WHERE user_id = %s AND status = 'active'
-               ORDER BY due_bucket, updated_at DESC""",
+               ORDER BY due_date IS NULL ASC, due_date ASC, updated_at DESC, id ASC""",
             (user_id,),
         )
         items = cur.fetchall()

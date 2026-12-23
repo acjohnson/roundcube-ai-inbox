@@ -79,7 +79,7 @@ Merge the `ai-inbox` service from `docker-compose.yml` into your existing compos
 | `ROUNDCUBE_DB_PREFIX` | *(empty)* | Optional prefix for the Roundcube `users` table only (e.g. `rc_`). The `ai_inbox_*` tables are always unprefixed |
 | `BACKFILL_NULL_USER_ROWS` | `false` | **Upgrade only:** assign pre-existing `user_id IS NULL` rows to this worker's user. See "Upgrading" — only safe if this worker's mailbox was the only writer to the database |
 | `TIMEZONE` | `UTC` | IANA timezone defining "today" for due dates/buckets, e.g. `America/Chicago` |
-| `LOOKBACK_DAYS` | `7` | How far back to fetch emails |
+| `LOOKBACK_DAYS` | `7` | First-run baseline window: on a user's first run only mail newer than this is imported. After that, unprocessed mail is fetched by UID regardless of age, so a backlog that ages past this window during an outage is not stranded |
 | `POLL_INTERVAL` | `900` | Seconds between runs |
 | `MAX_EMAILS_PER_RUN` | `50` | Max emails processed per cycle (oldest unprocessed first) |
 | `MAX_EMAIL_CHARS` | `3000` | Per-email body truncation for the LLM |

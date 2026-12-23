@@ -241,6 +241,17 @@ def test_get_active_items_scoped_and_includes_due_date(clean_db):
     assert items[0]["user_id"] == alice
 
 
+def test_get_active_items_ordered_by_due_date_undated_last(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    clean_db.add_item_raw(alice, "later", due_date=TODAY + timedelta(days=3))
+    clean_db.add_item_raw(alice, "undated", due_date=None, due_bucket="today")
+    clean_db.add_item_raw(alice, "today", due_date=TODAY)
+    clean_db.add_item_raw(alice, "overdue", due_date=TODAY - timedelta(days=1))
+
+    titles = [i["title"] for i in db_module.get_active_items(alice)]
+    assert titles == ["overdue", "today", "later", "undated"]
+
+
 def test_scoped_sql_prevents_cross_user_update_even_if_id_leaked(clean_db):
     """Defence in depth: valid_ids containing another user's id still
     cannot change that user's row (WHERE user_id = ...)."""
@@ -635,8 +646,9 @@ def test_worker_unknown_user_processes_nothing(clean_db, monkeypatch):
 
 
 def test_backlog_larger_than_max_drains_over_runs(clean_db, monkeypatch, fake_imap):
-    """End-to-end: newest 2 of 5 pre-processed must not strand the rest
-    (real fetch_new_emails + fake IMAPClient + real DB recording)."""
+    """End-to-end: a backlog larger than MAX drains oldest-first over
+    runs, including mail that a SINCE/lookback search would no longer
+    return (real fetch_new_emails + fake IMAPClient + real DB)."""
     alice = clean_db.seed_user("alice@example.com")
     monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice@example.com")
     monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 2)
@@ -644,12 +656,14 @@ def test_backlog_larger_than_max_drains_over_runs(clean_db, monkeypatch, fake_im
     monkeypatch.setattr(llm_client, "_chat", lambda system, user: "[]")
 
     fake_imap.reset([1, 2, 3, 4, 5])
-    # Newest two already processed (the old stranded-backlog shape).
-    for uid in ("4", "5"):
-        db_module.record_email(alice, uid, "INBOX", f"Email {uid}", "s@x", None)
+    # Baseline established (UID 1 processed in an earlier run); a SINCE
+    # search would now only return UID 5, stranding 2-4 -- post-baseline
+    # UID search must not.
+    fake_imap.since_min_uid = 5
+    db_module.record_email(alice, "1", "INBOX", "Email 1", "s@x", None)
 
     worker.run_once()
-    assert db_module.get_processed_uids(alice, "INBOX") == {"4", "5", "1", "2"}  # oldest first
+    assert db_module.get_processed_uids(alice, "INBOX") == {"1", "2", "3"}  # oldest first
     worker.run_once()
     assert db_module.get_processed_uids(alice, "INBOX") == {"1", "2", "3", "4", "5"}
     worker.run_once()  # nothing left; still a clean successful run
@@ -670,3 +684,119 @@ def test_get_last_run_info_scoped(clean_db):
 
     assert db_module.get_last_run_info(alice)["emails_processed"] == 3
     assert db_module.get_last_run_info(bob)["emails_processed"] == 5
+
+
+# --------------------------------------------------------------------------
+# Connection pool + retry (pure unit tests; no MariaDB needed)
+# --------------------------------------------------------------------------
+
+class _FakePhysicalConn:
+    def __init__(self, name):
+        self.name = name
+        self.closed = False
+        self.rollbacks = 0
+        self.ping_error = None
+
+    def ping(self, reconnect=False):
+        if self.ping_error:
+            raise self.ping_error
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def commit(self):
+        pass
+
+    def cursor(self, *args, **kwargs):
+        raise AssertionError("not used")
+
+    def close(self):
+        self.closed = True
+
+
+def test_connection_pool_reuses_and_rolls_back_on_release(monkeypatch):
+    created = []
+
+    def fake_connect(**kwargs):
+        conn = _FakePhysicalConn(f"conn{len(created)}")
+        created.append(conn)
+        return conn
+
+    monkeypatch.setattr(db_module.pymysql, "connect", fake_connect)
+    db_module._reset_connection_pool()
+    try:
+        first = db_module.get_connection()
+        first.close()
+        first.close()  # idempotent
+        second = db_module.get_connection()
+        assert len(created) == 1  # reused, no second physical connect
+        assert created[0].rollbacks >= 1  # released with rollback
+        second.close()
+    finally:
+        db_module._reset_connection_pool()
+
+
+def test_connection_pool_discards_stale_and_replaces(monkeypatch):
+    created = []
+
+    def fake_connect(**kwargs):
+        conn = _FakePhysicalConn(f"conn{len(created)}")
+        created.append(conn)
+        return conn
+
+    monkeypatch.setattr(db_module.pymysql, "connect", fake_connect)
+    db_module._reset_connection_pool()
+    try:
+        conn = db_module.get_connection()
+        conn.close()
+        created[0].ping_error = RuntimeError("server gone away")
+        conn = db_module.get_connection()
+        assert len(created) == 2
+        assert created[0].closed
+        conn.close()
+    finally:
+        db_module._reset_connection_pool()
+
+
+def test_new_connection_retries_transient_operational_errors(monkeypatch):
+    from pymysql.err import OperationalError
+
+    fake = _FakePhysicalConn("ok")
+    attempts = {"n": 0}
+
+    def flaky_connect(**kwargs):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise OperationalError(2003, "can't connect")
+        return fake
+
+    monkeypatch.setattr(db_module.pymysql, "connect", flaky_connect)
+    monkeypatch.setattr(db_module, "_CONNECT_RETRY_DELAY", 0)
+    db_module._reset_connection_pool()
+    try:
+        conn = db_module.get_connection()
+        assert attempts["n"] == 3
+        conn.close()
+        # Pooled now: next checkout reuses the one physical connection.
+        conn = db_module.get_connection()
+        assert attempts["n"] == 3
+        conn.close()
+    finally:
+        db_module._reset_connection_pool()
+
+
+def test_new_connection_gives_up_after_max_attempts(monkeypatch):
+    from pymysql.err import OperationalError
+
+    def always_fail(**kwargs):
+        raise OperationalError(2003, "still down")
+
+    monkeypatch.setattr(db_module.pymysql, "connect", always_fail)
+    monkeypatch.setattr(db_module, "_CONNECT_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(db_module, "_CONNECT_RETRY_DELAY", 0)
+    db_module._reset_connection_pool()
+    try:
+        with pytest.raises(OperationalError):
+            db_module.get_connection()
+    finally:
+        db_module._reset_connection_pool()

@@ -284,3 +284,25 @@ def test_backfill_on_when_opted_in(harness, monkeypatch):
     # Claim happens before recalc so claimed items are in scope this cycle.
     names = _event_names(fake_db)
     assert names.index("claim") < names.index("recalc")
+
+
+def test_init_db_with_retry_recovers_from_transient_failure(monkeypatch):
+    attempts = {"n": 0}
+
+    def flaky_init():
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise RuntimeError("MariaDB not up yet")
+
+    monkeypatch.setattr(worker.db, "init_db", flaky_init)
+    worker._init_db_with_retry(max_attempts=5, initial_delay=0)
+    assert attempts["n"] == 3
+
+
+def test_init_db_with_retry_gives_up_after_max_attempts(monkeypatch):
+    def always_fail():
+        raise RuntimeError("still down")
+
+    monkeypatch.setattr(worker.db, "init_db", always_fail)
+    with pytest.raises(RuntimeError, match="still down"):
+        worker._init_db_with_retry(max_attempts=2, initial_delay=0)

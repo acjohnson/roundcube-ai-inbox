@@ -25,6 +25,33 @@ def _handle_signal(signum, frame):
     _shutdown = True
 
 
+def _sleep_interruptible(seconds):
+    slept = 0
+    while slept < seconds and not _shutdown:
+        chunk = min(5, seconds - slept)
+        time.sleep(chunk)
+        slept += chunk
+
+
+def _init_db_with_retry(max_attempts=12, initial_delay=5):
+    """Run db.init_db(), retrying transient failures (e.g. MariaDB not up
+    yet when the container starts) instead of crashing out immediately.
+    Raises after max_attempts so a persistent error still fails loudly
+    (the container restart policy then restarts the worker)."""
+    delay = initial_delay
+    for attempt in range(1, max_attempts + 1):
+        try:
+            db.init_db()
+            return
+        except Exception:
+            if attempt >= max_attempts or _shutdown:
+                raise
+            log.exception("Database initialisation failed (attempt %d/%d); "
+                          "retrying in %ss...", attempt, max_attempts, delay)
+            _sleep_interruptible(delay)
+            delay = min(delay * 2, 60)
+
+
 signal.signal(signal.SIGTERM, _handle_signal)
 signal.signal(signal.SIGINT, _handle_signal)
 
@@ -76,9 +103,13 @@ def run_once():
         since_date = imap_client.get_lookback_date()
 
         # Fetch oldest unprocessed emails first (worker passes this user's
-        # processed UIDs so a backlog drains over several runs).
-        log.info("Fetching emails since %s for user_id=%s", since_date, user_id)
+        # processed UIDs so a backlog drains over several runs). The
+        # lookback date is only the first-run baseline; after that, fetch
+        # is by UID baseline (see imap_client.fetch_new_emails).
         processed_uids = db.get_processed_uids(user_id, Config.IMAP_FOLDER)
+        log.info("Fetching oldest unprocessed emails for user_id=%s "
+                 "(%d already processed for %s)",
+                 user_id, len(processed_uids), Config.IMAP_FOLDER)
         emails = imap_client.fetch_new_emails(since_date, exclude_uids=processed_uids)
 
         if not emails:
@@ -156,7 +187,7 @@ def main():
              Config.TIMEZONE, Config.BACKFILL_NULL_USER_ROWS)
     log.info("  Poll interval: %ds, Lookback: %d days", Config.POLL_INTERVAL, Config.LOOKBACK_DAYS)
 
-    db.init_db()
+    _init_db_with_retry()
 
     while not _shutdown:
         start = time.time()
@@ -166,10 +197,7 @@ def main():
         log.info("Cycle complete in %.1fs. Next run in %.0fs", elapsed, remaining)
 
         # Sleep in small increments so we can respond to signals
-        slept = 0
-        while slept < remaining and not _shutdown:
-            time.sleep(min(5, remaining - slept))
-            slept += 5
+        _sleep_interruptible(remaining)
 
     log.info("AI Inbox worker stopped")
 

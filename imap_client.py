@@ -19,6 +19,13 @@ def connect():
     return client
 
 
+def _uid_as_int(uid):
+    try:
+        return int(uid)
+    except (TypeError, ValueError):
+        return None
+
+
 def fetch_new_emails(since_date, exclude_uids=None):
     """Fetch up to MAX_EMAILS_PER_RUN oldest not-yet-processed emails.
 
@@ -26,96 +33,170 @@ def fetch_new_emails(since_date, exclude_uids=None):
     FIRST, then the oldest remaining UIDs are taken. Taking the newest N
     first (the old behaviour) meant a backlog larger than
     MAX_EMAILS_PER_RUN whose newest N were already processed would never
-    reach the older unprocessed mail. Returns list of email dicts in
-    ascending UID (oldest-first) order.
+    reach the older unprocessed mail.
+
+    The lookback window is only a *first-run baseline*. With no processed
+    mail yet for this user we search ``SINCE since_date`` so a brand-new
+    worker does not import the folder's entire history. Once this user has
+    processed mail, we instead search ALL UIDs and exclude anything older
+    than the oldest processed UID (the baseline): post-baseline mail is
+    then fetched oldest-first regardless of its age, so a backlog that
+    aged past LOOKBACK_DAYS during an outage is *not* stranded by a date
+    cutoff. Pre-baseline UIDs (predating the first-run window) remain
+    permanently out of scope, as originally intended by LOOKBACK_DAYS.
+    Returns list of email dicts in ascending UID (oldest-first) order.
     """
     client = connect()
     try:
-        since_str = since_date.strftime("%d-%b-%Y")
-        criteria = ["SINCE", since_str]
-        uids = client.search(criteria)
+        exclude = {str(uid) for uid in (exclude_uids or set())}
+        exclude_ints = [n for n in (_uid_as_int(u) for u in exclude) if n is not None]
+        baseline_uid = min(exclude_ints) if exclude_ints else None
 
+        if baseline_uid is not None or since_date is None:
+            criteria = ["ALL"]
+        else:
+            criteria = ["SINCE", since_date.strftime("%d-%b-%Y")]
+
+        uids = client.search(criteria)
         if not uids:
             return []
 
-        exclude = {str(uid) for uid in (exclude_uids or set())}
         # IMAP UIDs are ascending ints; sort numerically so "oldest first"
         # does not depend on server/client ordering quirks.
         try:
             ordered = sorted(uids, key=lambda u: int(u))
         except (TypeError, ValueError):
             ordered = sorted(uids, key=lambda u: str(u))
-        candidates = [uid for uid in ordered if str(uid) not in exclude]
+
+        def _eligible(uid):
+            if str(uid) in exclude:
+                return False
+            if baseline_uid is not None:
+                uid_int = _uid_as_int(uid)
+                # Non-numeric UID (should not happen in IMAP): keep it
+                # eligible rather than silently dropping mail.
+                return uid_int is None or uid_int >= baseline_uid
+            return True
+
+        candidates = [uid for uid in ordered if _eligible(uid)]
         uids = candidates[: Config.MAX_EMAILS_PER_RUN]
 
         emails = []
         for uid in uids:
             data = client.fetch([uid], ["RFC822"])
-            if not data:
-                continue
-            email = _parse_email(data, uid)
-            if email:
-                emails.append(email)
+            # _parse_email always returns a dict for this UID (a logged
+            # placeholder for empty/unparseable mail), so such a message
+            # is triaged/recorded like any other instead of being
+            # re-fetched forever and stalling the oldest-first queue.
+            emails.append(_parse_email(data, uid))
 
         return emails
     finally:
         client.logout()
 
 
+def _raw_message_bytes(data):
+    """First RFC822 bytes payload in an IMAP fetch result, or None."""
+    if not data or not hasattr(data, "items"):
+        return None
+    for _uid_val, parts in data.items():
+        if not hasattr(parts, "values"):
+            continue
+        for part in parts.values():
+            if isinstance(part, (bytes, bytearray)):
+                # Strip the [UID RFC822] prefix some servers include.
+                match = re.match(rb"^\[.*?\]\s*", part)
+                return bytes(part[match.end():]) if match else bytes(part)
+    return None
+
+
+def _part_text(part):
+    """Text content of a mail part; "" on any shape/decoding oddity."""
+    try:
+        content = part.get_content()
+    except Exception:
+        log.debug("Could not read content of mail part %r",
+                  part.get_content_type(), exc_info=True)
+        return ""
+    if content is None:
+        return ""
+    if isinstance(content, (bytes, bytearray)):
+        return bytes(content).decode("utf-8", errors="replace")
+    return content if isinstance(content, str) else str(content)
+
+
+def _extract_body(msg):
+    """Plain-text body: first non-empty text/plain part, else HTML as text."""
+    if msg.is_multipart():
+        html_part = None
+        for part in msg.walk():
+            content_type = part.get_content_type()
+            if content_type == "text/plain":
+                text = _part_text(part)
+                if text.strip():
+                    return text
+            elif content_type == "text/html" and html_part is None:
+                html_part = part
+        return _extract_text(_part_text(html_part)) if html_part is not None else ""
+
+    content_type = msg.get_content_type()
+    if content_type == "text/plain":
+        return _part_text(msg)
+    if content_type == "text/html":
+        return _extract_text(_part_text(msg))
+    return ""
+
+
+def _empty_email(uid, reason):
+    log.warning("%s (UID %s); returning an empty placeholder so this "
+                "message does not stall the queue", reason, uid)
+    return {"uid": str(uid), "subject": "", "sender": "", "date": None, "body": ""}
+
+
 def _parse_email(data, uid):
-    """Parse raw IMAP data into a dict using Python's email module."""
+    """Parse raw IMAP data into a dict using Python's email module.
+
+    Always returns a dict for ``uid``: empty or unparseable messages come
+    back as a logged empty placeholder (empty subject/body) rather than
+    None, so the caller can triage and record them as processed instead of
+    re-fetching the same unprocessable message every cycle. Locals are
+    initialised on every path (the previous version could reference
+    subject/body/date before assignment when a fetch contained no bytes).
+    """
     import email as email_lib
     from email import policy
+    from email.utils import parsedate_to_datetime
 
-    for uid_val, parts in data.items():
-        for part in parts.values():
-            if not isinstance(part, (bytes, bytearray)):
-                continue
-            # Strip the [UID RFC822] prefix
-            match = re.match(rb"^\[.*?\]\s*", part)
-            if match:
-                raw = part[match.end():]
-            else:
-                raw = part
+    raw = _raw_message_bytes(data)
+    if raw is None:
+        return _empty_email(uid, "No RFC822 data in IMAP fetch result")
 
-            msg = email_lib.message_from_bytes(raw, policy=policy.default)
-            subject = msg.get("Subject", "") or ""
-            sender = msg.get("From", "") or ""
-            date = msg.get("Date")
-            if date:
-                from email.utils import parsedate_to_datetime
-                try:
-                    date = parsedate_to_datetime(date)
-                except Exception:
-                    date = None
-            else:
-                date = None
+    try:
+        msg = email_lib.message_from_bytes(raw, policy=policy.default)
+    except Exception:
+        log.warning("Could not parse RFC822 message for UID %s", uid, exc_info=True)
+        return _empty_email(uid, "Unparseable RFC822 message")
 
-            # Extract plain text body
-            body = ""
-            if msg.is_multipart():
-                for part in msg.walk():
-                    if part.get_content_type() == "text/plain":
-                        body = part.get_content()
-                        break
-                if not body:
-                    for part in msg.walk():
-                        if part.get_content_type() == "text/html":
-                            body = _extract_text(part.get_content().encode("utf-8"))
-                            break
-            else:
-                content_type = msg.get_content_type()
-                if content_type == "text/plain":
-                    body = msg.get_content()
-                elif content_type == "text/html":
-                    body = _extract_text(msg.get_content().encode("utf-8"))
+    # policy.default header objects decode RFC 2047 when stringified.
+    subject = str(msg.get("Subject", "") or "")
+    sender = str(msg.get("From", "") or "")
 
-    # Truncate body
+    date = None
+    date_header = msg.get("Date")
+    if date_header:
+        try:
+            date = parsedate_to_datetime(str(date_header))
+        except Exception:
+            date = None
+
+    body = _extract_body(msg) or ""
+
     if len(body) > Config.MAX_EMAIL_CHARS:
         body = body[: Config.MAX_EMAIL_CHARS] + "\n[...truncated...]"
 
     if not subject and not body:
-        return None
+        log.warning("Email UID %s has neither subject nor body; returning "
+                    "an empty placeholder so it does not stall the queue", uid)
 
     return {
         "uid": str(uid),
@@ -126,31 +207,11 @@ def _parse_email(data, uid):
     }
 
 
-def _decode_header(value):
-    """Decode RFC 2047 encoded headers."""
-    # Remove the "HEADER:" prefix
-    if ":" in value:
-        value = value.split(":", 1)[1].strip()
-    try:
-        import email.header
-
-        decoded = email.header.decode_header(value)
-        parts = []
-        for text, charset in decoded:
-            if isinstance(text, bytes):
-                parts.append(text.decode(charset or "utf-8", errors="replace"))
-            else:
-                parts.append(text)
-        return "".join(parts)
-    except Exception:
-        return value
-
-
-def _extract_text(raw_bytes):
-    """Extract plain text from raw email body bytes."""
-    try:
-        text = raw_bytes.decode("utf-8", errors="replace")
-    except Exception:
+def _extract_text(text):
+    """Extract plain text from an HTML string (bytes also accepted)."""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8", errors="replace")
+    if not isinstance(text, str):
         return ""
 
     # If it looks like HTML, strip tags
@@ -164,27 +225,13 @@ def _extract_text(raw_bytes):
     return "\n".join(lines)
 
 
-def _parse_date(date_str):
-    """Parse an IMAP date string into a datetime."""
-    if not date_str:
-        return None
-    # Remove "DATE:" prefix
-    if ":" in date_str:
-        date_str = date_str.split(":", 1)[1].strip()
-    try:
-        from email.utils import parsedate_to_datetime
-
-        return parsedate_to_datetime(date_str)
-    except Exception:
-        return None
-
-
 def get_lookback_date():
-    """Return the date to start fetching from.
+    """Return the first-run baseline window start.
 
-    Based on "today" in the configured TIMEZONE (not server-local time):
-    the current instant in that timezone, minus LOOKBACK_DAYS. The returned
-    aware datetime's calendar date is what fetch_new_emails puts in SINCE.
+    Now in the configured TIMEZONE (not server-local time), minus
+    LOOKBACK_DAYS. Only used before this user has processed any mail (see
+    fetch_new_emails); afterwards the search is by UID baseline, not date,
+    so mail that aged past the lookback during an outage is not stranded.
     """
     from due_dates import get_timezone
 

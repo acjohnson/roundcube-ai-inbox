@@ -54,6 +54,8 @@ class Config:
     TIMEZONE = os.environ.get("TIMEZONE", "UTC") or "UTC"
 
     # Processing
+    # First-run baseline window only; after a user has processed mail the
+    # fetch is by UID baseline regardless of age (see imap_client).
     LOOKBACK_DAYS = int(os.environ.get("LOOKBACK_DAYS", "7"))
     POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "900"))  # seconds (15 min)
     MAX_EMAILS_PER_RUN = int(os.environ.get("MAX_EMAILS_PER_RUN", "50"))

@@ -194,12 +194,14 @@ class FakeIMAPClient:
     uids = []
     messages = {}  # uid -> raw bytes
     search_calls = []
+    since_min_uid = 0  # SINCE searches only return UIDs >= this (fake server dates)
 
     @classmethod
     def reset(cls, uids):
         cls.uids = list(uids)
         cls.messages = {int(u): make_raw_email(u) for u in cls.uids}
         cls.search_calls = []
+        cls.since_min_uid = 0
 
     def __init__(self, host, port, ssl=True):
         self.host, self.port, self.ssl = host, port, ssl
@@ -212,6 +214,8 @@ class FakeIMAPClient:
 
     def search(self, criteria):
         type(self).search_calls.append(criteria)
+        if "SINCE" in criteria:
+            return [u for u in type(self).uids if int(u) >= type(self).since_min_uid]
         return list(type(self).uids)
 
     def fetch(self, uids, parts):
