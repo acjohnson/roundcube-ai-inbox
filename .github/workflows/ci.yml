@@ -34,7 +34,13 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
       - name: Run tests (DB tests use the MariaDB service container)
-        run: pytest -q
+        run: |
+          set -o pipefail
+          pytest -q 2>&1 | tee pytest-output.txt
+      - name: Publish test output to job summary
+        if: always()
+        run: |
+          { echo '## pytest output'; echo '```'; tail -n 300 pytest-output.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   docker-image:
     runs-on: ubuntu-latest
