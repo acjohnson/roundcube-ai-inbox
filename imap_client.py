@@ -67,15 +67,17 @@ def _folder_uidnext(client):
     return 0
 
 
-def _oldest_eligible_uids_windowed(client, eligible, baseline_uid, limit):
+def _oldest_eligible_uids_windowed(client, eligible, watermark_uid, limit):
     """Oldest eligible UIDs via ascending UID-window searches.
 
-    Windows run from the baseline UID up to UIDNEXT-1 and stop as soon as
-    ``limit`` eligible UIDs are collected, so each SEARCH response is a
-    small untagged line even in folders with hundreds of thousands of
-    messages (a single SEARCH ALL returns every UID on one line and
-    exceeds imaplib's line limit there). Empty windows inside the folder
-    are simply skipped -- UIDNEXT, not emptiness, ends the scan.
+    Windows run from just above the watermark UID (the newest processed
+    UID; new mail always gets higher UIDs) up to UIDNEXT-1 and stop as
+    soon as ``limit`` eligible UIDs are collected, so each SEARCH
+    response is a small untagged line even in folders with hundreds of
+    thousands of messages (a single SEARCH ALL returns every UID on one
+    line and exceeds imaplib's line limit there). Empty windows inside
+    the folder are simply skipped -- UIDNEXT, not emptiness, ends the
+    scan.
 
     Returns the UID list (possibly empty), or None when UIDNEXT is
     unavailable and the caller should fall back to SEARCH ALL.
@@ -84,7 +86,7 @@ def _oldest_eligible_uids_windowed(client, eligible, baseline_uid, limit):
     if not uidnext:
         return None
     found = []
-    lo = baseline_uid if baseline_uid is not None else 1
+    lo = watermark_uid + 1 if watermark_uid is not None else 1
     while lo < uidnext and len(found) < limit:
         hi = min(lo + _UID_WINDOW - 1, uidnext - 1)
         for uid in _sorted_uids(client.search(["UID", f"{lo}:{hi}"])):
@@ -108,40 +110,44 @@ def fetch_new_emails(since_date, exclude_uids=None):
     The lookback window is only a *first-run baseline*. With no processed
     mail yet for this user we search ``SINCE since_date`` so a brand-new
     worker does not import the folder's entire history. Once this user has
-    processed mail, we instead walk UID windows upward from the oldest
-    processed UID (the baseline) to UIDNEXT, excluding anything older:
-    post-baseline mail is then fetched oldest-first regardless of its age,
-    so a backlog that aged past LOOKBACK_DAYS during an outage is *not*
-    stranded by a date cutoff. Pre-baseline UIDs (predating the first-run
-    window) remain permanently out of scope, as originally intended by
-    LOOKBACK_DAYS. Windowed search (stopping at the limit) keeps every
-    SEARCH response small even in folders with hundreds of thousands of
-    messages, where one SEARCH ALL line would exceed imaplib's limits.
+    processed mail, eligibility is governed by a *watermark*: the newest
+    processed UID. IMAP UIDs only ever increase, so mail newer than the
+    watermark is exactly the mail that arrived after the last processed
+    message -- new arrivals, fetched oldest-first regardless of age, so
+    a backlog that aged past LOOKBACK_DAYS during an outage (or beyond
+    MAX_EMAILS_PER_RUN) is *not* stranded by a date cutoff. Unprocessed
+    holes *below* the watermark are history, not backlog, and remain
+    permanently out of scope -- otherwise the naive rule "everything
+    since the oldest processed UID" would import the folder's entire
+    history whenever the processed set spans years with gaps.
+    Windowed search (stopping at the limit) keeps every SEARCH response
+    small even in folders with hundreds of thousands of messages, where
+    one SEARCH ALL line would exceed imaplib's limits.
     Returns list of email dicts in ascending UID (oldest-first) order.
     """
     client = connect()
     try:
         exclude = {str(uid) for uid in (exclude_uids or set())}
         exclude_ints = [n for n in (_uid_as_int(u) for u in exclude) if n is not None]
-        baseline_uid = min(exclude_ints) if exclude_ints else None
+        watermark_uid = max(exclude_ints) if exclude_ints else None
 
         def _eligible(uid):
             if str(uid) in exclude:
                 return False
-            if baseline_uid is not None:
+            if watermark_uid is not None:
                 uid_int = _uid_as_int(uid)
                 # Non-numeric UID (should not happen in IMAP): keep it
                 # eligible rather than silently dropping mail.
-                return uid_int is None or uid_int >= baseline_uid
+                return uid_int is None or uid_int > watermark_uid
             return True
 
         limit = Config.MAX_EMAILS_PER_RUN
-        if baseline_uid is not None or since_date is None:
-            # Post-baseline: ascending UID windows from the baseline to
-            # UIDNEXT, stopping at the limit (see
+        if watermark_uid is not None or since_date is None:
+            # Post-baseline: ascending UID windows from above the
+            # watermark to UIDNEXT, stopping at the limit (see
             # _oldest_eligible_uids_windowed). SEARCH ALL would return
             # every UID on one line -- fatal in very large folders.
-            uids = _oldest_eligible_uids_windowed(client, _eligible, baseline_uid, limit)
+            uids = _oldest_eligible_uids_windowed(client, _eligible, watermark_uid, limit)
             if uids is None:
                 log.warning(
                     "Folder UIDNEXT unavailable; falling back to SEARCH ALL "

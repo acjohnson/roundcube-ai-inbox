@@ -288,7 +288,8 @@ def run_once():
         # Fetch oldest unprocessed emails first (worker passes this user's
         # processed UIDs so a backlog drains over several runs). The
         # lookback date is only the first-run baseline; after that, fetch
-        # is by UID baseline (see imap_client.fetch_new_emails).
+        # is by UID watermark -- mail newer than the newest processed UID
+        # (see imap_client.fetch_new_emails).
         processed_uids = db.get_processed_uids(user_id, Config.IMAP_FOLDER)
         log.info("Fetching oldest unprocessed emails for user_id=%s "
                  "(%d already processed for %s)",
