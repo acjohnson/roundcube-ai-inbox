@@ -622,3 +622,41 @@ def test_init_db_with_retry_gives_up_after_max_attempts(monkeypatch):
     monkeypatch.setattr(worker.db, "init_db", always_fail)
     with pytest.raises(RuntimeError, match="still down"):
         worker._init_db_with_retry(max_attempts=2, initial_delay=0)
+
+
+def test_build_id_full_sha_truncated_to_12(monkeypatch):
+    monkeypatch.setattr(Config, "BUILD_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+    assert worker._build_id() == "0123456789ab"
+
+
+def test_build_id_short_hash_and_version_strings_kept(monkeypatch):
+    monkeypatch.setattr(Config, "BUILD_COMMIT", "abc1234")
+    assert worker._build_id() == "abc1234"
+    monkeypatch.setattr(Config, "BUILD_COMMIT", "v1.2.3")
+    assert worker._build_id() == "v1.2.3"
+    monkeypatch.setattr(Config, "BUILD_COMMIT", "  padded  ")
+    assert worker._build_id() == "padded"
+
+
+def test_build_id_git_fallback_then_unknown(monkeypatch):
+    monkeypatch.setattr(Config, "BUILD_COMMIT", "")
+
+    class Result:
+        returncode = 0
+        stdout = "deadbee\n"
+
+    monkeypatch.setattr(worker.subprocess, "run", lambda *a, **k: Result())
+    assert worker._build_id() == "deadbee"
+
+    class Failed:
+        returncode = 128
+        stdout = ""
+
+    monkeypatch.setattr(worker.subprocess, "run", lambda *a, **k: Failed())
+    assert worker._build_id() == "unknown"
+
+    def boom(*a, **k):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(worker.subprocess, "run", boom)
+    assert worker._build_id() == "unknown"
