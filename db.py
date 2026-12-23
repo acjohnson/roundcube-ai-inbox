@@ -9,7 +9,7 @@ import pymysql.cursors
 from pymysql.err import OperationalError
 
 from config import Config
-from due_dates import compute_due_bucket, parse_due_date
+from due_dates import compute_due_bucket, parse_due_date, parse_roundcube_preferences
 
 log = logging.getLogger(__name__)
 
@@ -373,16 +373,137 @@ def resolve_roundcube_user_id():
     return None
 
 
-def claim_null_user_rows(user_id):
-    """Assign NULL-owner rows in all three tables to ``user_id`` (opt-in).
+def get_user_preferences(user_id):
+    """Parsed Roundcube preferences dict for a user ({} on any problem).
 
-    Only safe when this worker's mailbox was the only writer to the
-    database (see README upgrade section). Idempotent.
+    Corrupt/missing preferences — including a users table without a
+    preferences column — must never fail a cycle, so failures log and
+    return {} (callers fall back to the next timezone option).
+    """
+    table = _users_table_name()
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        try:
+            cur.execute(f"SELECT preferences FROM `{table}` WHERE user_id = %s", (user_id,))
+            row = cur.fetchone()
+        finally:
+            cur.close()
+            conn.close()
+    except Exception as e:
+        log.warning("Could not read preferences for user_id=%s (%s); ignoring them",
+                    user_id, e)
+        return {}
+    if not row:
+        log.warning("No %s row for user_id=%s when reading preferences", table, user_id)
+        return {}
+    return parse_roundcube_preferences(row.get("preferences"))
+
+
+def count_roundcube_users():
+    """Total number of rows in Roundcube's users table."""
+    table = _users_table_name()
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(f"SELECT COUNT(*) AS cnt FROM `{table}`")
+        row = cur.fetchone()
+    finally:
+        cur.close()
+        conn.close()
+    return int(row["cnt"]) if row else 0
+
+
+def null_user_row_counts():
+    """Count NULL-owner rows in all three tables (one cheap query).
+
+    This is the steady-state auto-backfill check: once no NULL rows
+    remain it costs exactly this single indexed query per cycle.
+    """
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT
+              (SELECT COUNT(*) FROM ai_inbox_emails WHERE user_id IS NULL) AS emails,
+              (SELECT COUNT(*) FROM ai_inbox_items WHERE user_id IS NULL) AS items,
+              (SELECT COUNT(*) FROM ai_inbox_runs WHERE user_id IS NULL) AS runs
+        """)
+        row = cur.fetchone()
+    finally:
+        cur.close()
+        conn.close()
+    return {
+        "ai_inbox_emails": int(row["emails"]) if row else 0,
+        "ai_inbox_items": int(row["items"]) if row else 0,
+        "ai_inbox_runs": int(row["runs"]) if row else 0,
+    }
+
+
+def null_owner_email_folders():
+    """Map of folder -> NULL-owner ai_inbox_emails row count."""
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT folder, COUNT(*) AS cnt FROM ai_inbox_emails "
+            "WHERE user_id IS NULL GROUP BY folder ORDER BY folder"
+        )
+        rows = cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
+    return {str(row["folder"]): int(row["cnt"]) for row in rows}
+
+
+def get_null_owner_emails(folder):
+    """NULL-owner ai_inbox_emails rows (id/uid/subject/sender) for a folder."""
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT id, uid, subject, sender FROM ai_inbox_emails "
+            "WHERE user_id IS NULL AND folder = %s ORDER BY id ASC",
+            (folder,),
+        )
+        rows = list(cur.fetchall())
+    finally:
+        cur.close()
+        conn.close()
+    return rows
+
+
+def claim_null_user_rows(user_id):
+    """Assign NULL-owner rows in all three tables to ``user_id``.
+
+    One transaction. A NULL-owner email that duplicates one this user
+    already processed (same uid+folder — the (user_id, uid, folder)
+    unique key) is deleted instead of failing the claim, as are exact
+    duplicates among the NULL rows themselves (keeping the lowest id).
+    Idempotent.
     """
     counts = {}
     conn = get_connection()
     cur = conn.cursor()
     try:
+        cur.execute(
+            """DELETE e FROM ai_inbox_emails e
+               JOIN ai_inbox_emails existing
+                 ON existing.user_id = %s AND existing.uid = e.uid
+                AND existing.folder = e.folder
+               WHERE e.user_id IS NULL""",
+            (user_id,),
+        )
+        deleted_duplicates = cur.rowcount or 0
+        cur.execute(
+            """DELETE e FROM ai_inbox_emails e
+               JOIN ai_inbox_emails keep
+                 ON keep.user_id IS NULL AND keep.uid = e.uid
+                AND keep.folder = e.folder AND keep.id < e.id
+               WHERE e.user_id IS NULL"""
+        )
+        deleted_duplicates += cur.rowcount or 0
+
         for table in ("ai_inbox_emails", "ai_inbox_items", "ai_inbox_runs"):
             cur.execute(f"UPDATE {table} SET user_id = %s WHERE user_id IS NULL", (user_id,))
             counts[table] = cur.rowcount
@@ -393,6 +514,7 @@ def claim_null_user_rows(user_id):
     finally:
         cur.close()
         conn.close()
+    counts["deleted_duplicate_emails"] = deleted_duplicates
     if any(counts.values()):
         log.info("Backfilled NULL user_id rows to user_id=%s: %s", user_id, counts)
     return counts

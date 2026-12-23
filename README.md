@@ -39,6 +39,23 @@ the worker processes no mail that cycle, logs why, and retries next cycle.
 Set `ROUNDCUBE_MAIL_HOST` if the same username exists for several mail
 hosts and needs disambiguating.
 
+## Timezone
+
+"Today" — used for due buckets and in the LLM prompt — is defined by a
+timezone chosen each cycle, in this order:
+
+1. The `TIMEZONE` env var, if set. An invalid value is a configuration
+   error and fails the run.
+2. The user's `ai_inbox_timezone` preference. The plugin saves the
+   timezone each user picks in Roundcube settings there.
+3. Roundcube's own `timezone` preference for the user, unless it is `auto`.
+4. `UTC`.
+
+Corrupt preferences, or an unknown timezone in a preference, fall through
+to the next option and never fail the cycle. The chosen timezone (and
+where it came from) is logged whenever it changes. Normally you don't set
+`TIMEZONE` at all; set it only to override every user's preference.
+
 ## Setup
 
 ### 1. Build the image
@@ -77,8 +94,8 @@ Merge the `ai-inbox` service from `docker-compose.yml` into your existing compos
 | `ROUNDCUBE_USER` | `IMAP_USER` | Username matched against `users.username` to resolve this worker's `user_id`. Set only if it differs from the IMAP login |
 | `ROUNDCUBE_MAIL_HOST` | *(unset)* | Optional: also match `users.mail_host`. Only needed if a username is ambiguous |
 | `ROUNDCUBE_DB_PREFIX` | *(empty)* | Optional prefix for the Roundcube `users` table only (e.g. `rc_`). The `ai_inbox_*` tables are always unprefixed |
-| `BACKFILL_NULL_USER_ROWS` | `false` | **Upgrade only:** assign pre-existing `user_id IS NULL` rows to this worker's user. See "Upgrading" — only safe if this worker's mailbox was the only writer to the database |
-| `TIMEZONE` | `UTC` | IANA timezone defining "today" for due dates/buckets, e.g. `America/Chicago` |
+| `BACKFILL_NULL_USER_ROWS` | `auto` | How to handle pre-existing `user_id IS NULL` rows. `auto` (default): claim them only when provably this mailbox's (single Roundcube user, or stored emails match this mailbox's headers) — see "Upgrading". `true`: always assign them to this worker's user. `false`: never |
+| `TIMEZONE` | *(unset)* | Optional explicit IANA timezone defining "today" for due dates/buckets, e.g. `America/Chicago`. When unset, the timezone comes from the user's Roundcube preferences, then `UTC`. See "Timezone" |
 | `LOOKBACK_DAYS` | `7` | First-run baseline window: on a user's first run only mail newer than this is imported. After that, unprocessed mail is fetched by UID regardless of age, so a backlog that ages past this window during an outage is not stranded |
 | `POLL_INTERVAL` | `900` | Seconds between runs |
 | `MAX_EMAILS_PER_RUN` | `50` | Max emails processed per cycle (oldest unprocessed first) |
@@ -139,26 +156,39 @@ over the bucket from that point.)
 ## Upgrading
 
 Existing installs have rows with no owner (`user_id IS NULL`), which the
-plugin's default per-user mode never shows. Upgrade in this order:
+plugin's default per-user mode never shows. In the normal case **no
+settings are needed** — upgrade the worker first, then the plugin:
 
-1. **Leave the plugin in single-user mode** (`ai_inbox_single_user` set),
-   so existing NULL-owner rows remain visible during the upgrade.
-2. **Upgrade the worker.** On startup it migrates the schema (adds
+1. **Upgrade the worker.** On startup it migrates the schema (adds
    `user_id`/`due_date`, swaps the `ai_inbox_emails` unique key to
    `(user_id, uid, folder)`, adds indexes) and from then on writes every
-   row with its resolved `user_id`. If — and only if — this worker's
-   mailbox was the only one that ever wrote to these tables, you may set
-   `BACKFILL_NULL_USER_ROWS=true` for the first cycles so the pre-existing
-   NULL-owner rows in all three tables are assigned to this worker's
-   user. **Do not enable this if another mailbox/user's worker ever wrote
-   to the same tables**: it would hand their rows to this user. (It is
-   idempotent; turn it back off once backfilled.)
-3. **Check that `user_id` is filled in**, e.g.
-   `SELECT user_id, COUNT(*) FROM ai_inbox_items GROUP BY user_id;`
-   (and similarly for `ai_inbox_runs` / `ai_inbox_emails`). There should
-   be no `NULL` group you care about.
-4. **Set the plugin's `ai_inbox_single_user` to `null`** so it switches to
-   per-user mode (`user_id = <logged-in user>`).
+   row with its resolved `user_id`. It also reads each user's timezone
+   from Roundcube preferences (`ai_inbox_timezone`, saved by the plugin),
+   so no `TIMEZONE` env var is needed.
+2. **Automatic backfill claims the NULL-owner rows.** If such rows exist,
+   the worker assigns them to its user when that's provably safe: either
+   Roundcube's `users` table has exactly one user, or the NULL-owner
+   emails stored for `IMAP_FOLDER` match this mailbox (subject and sender
+   of the stored UIDs, fetched header-only). At least one email must
+   match and none may mismatch; UIDs deleted from the mailbox and rows
+   with both subject and sender empty count as neither, and NULL-owner
+   emails stored for any other folder block claiming entirely. If the
+   worker decides not to claim, it logs once why, and how to override.
+   To force claiming anyway (you know the rows are yours, but e.g. mail
+   moved folders) set `BACKFILL_NULL_USER_ROWS=true`; to never claim, set
+   it to `false`. The default is `auto`. If the IMAP check itself fails,
+   the run fails and is retried next cycle rather than processing mail
+   without the claim. Claiming is a single transaction; once no
+   NULL-owner rows remain it costs one cheap query per cycle.
+3. **Upgrade the plugin** (now that `user_id` is filled in) to get the
+   per-user timezone setting. If you previously set the plugin's
+   `ai_inbox_single_user` for the old upgrade path, clear it so the
+   plugin uses per-user mode (`user_id = <logged-in user>`).
+
+Check that `user_id` is filled in, e.g.
+`SELECT user_id, COUNT(*) FROM ai_inbox_items GROUP BY user_id;`
+(and similarly for `ai_inbox_runs` / `ai_inbox_emails`). There should be
+no `NULL` group once backfill has run.
 
 ## Tests
 

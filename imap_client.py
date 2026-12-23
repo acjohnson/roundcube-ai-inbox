@@ -153,6 +153,15 @@ def _empty_email(uid, reason):
     return {"uid": str(uid), "subject": "", "sender": "", "date": None, "body": ""}
 
 
+def _subject_sender(msg):
+    """Subject/sender exactly as stored in ai_inbox_emails by _parse_email.
+
+    policy.default header objects decode RFC 2047 when stringified; the
+    auto-backfill mailbox check compares against these same strings.
+    """
+    return str(msg.get("Subject", "") or ""), str(msg.get("From", "") or "")
+
+
 def _parse_email(data, uid):
     """Parse raw IMAP data into a dict using Python's email module.
 
@@ -177,9 +186,7 @@ def _parse_email(data, uid):
         log.warning("Could not parse RFC822 message for UID %s", uid, exc_info=True)
         return _empty_email(uid, "Unparseable RFC822 message")
 
-    # policy.default header objects decode RFC 2047 when stringified.
-    subject = str(msg.get("Subject", "") or "")
-    sender = str(msg.get("From", "") or "")
+    subject, sender = _subject_sender(msg)
 
     date = None
     date_header = msg.get("Date")
@@ -207,6 +214,66 @@ def _parse_email(data, uid):
     }
 
 
+_HEADER_FETCH_BATCH_SIZE = 100
+
+
+def _parse_headers(data, uid):
+    """{subject, sender} from an IMAP header-fetch result, or None."""
+    import email as email_lib
+    from email import policy
+
+    raw = _raw_message_bytes(data)
+    if raw is None:
+        return None
+    try:
+        msg = email_lib.message_from_bytes(raw, policy=policy.default)
+    except Exception:
+        log.warning("Could not parse headers for UID %s", uid, exc_info=True)
+        return {"subject": "", "sender": ""}
+    subject, sender = _subject_sender(msg)
+    return {"subject": subject, "sender": sender}
+
+
+def fetch_email_headers(uids, batch_size=_HEADER_FETCH_BATCH_SIZE):
+    """Fetch Subject/From headers for UIDs, headers-only, in batches.
+
+    Uses BODY.PEEK[HEADER] on a readonly folder, so mail is not marked
+    read. Returns {uid_str: {"subject": ..., "sender": ...}} for UIDs
+    still present in the mailbox; UIDs no longer present are simply
+    absent from the result. Subject/sender are parsed exactly as
+    _parse_email stores them. Raises on IMAP failure (callers doing the
+    auto-backfill mailbox check must fail the run rather than guess).
+    """
+    if not batch_size or batch_size < 1:
+        batch_size = _HEADER_FETCH_BATCH_SIZE
+    wanted = []
+    seen = set()
+    for uid in uids or []:
+        key = str(uid)
+        if key not in seen:
+            seen.add(key)
+            wanted.append(uid)
+
+    headers = {}
+    if not wanted:
+        return headers
+
+    client = connect()
+    try:
+        for start in range(0, len(wanted), batch_size):
+            batch = wanted[start:start + batch_size]
+            data = client.fetch(batch, ["BODY.PEEK[HEADER]"])
+            if not data:
+                continue
+            for uid_key, parts in data.items():
+                parsed = _parse_headers({uid_key: parts}, uid_key)
+                if parsed is not None:
+                    headers[str(uid_key)] = parsed
+        return headers
+    finally:
+        client.logout()
+
+
 def _extract_text(text):
     """Extract plain text from an HTML string (bytes also accepted)."""
     if isinstance(text, (bytes, bytearray)):
@@ -225,15 +292,17 @@ def _extract_text(text):
     return "\n".join(lines)
 
 
-def get_lookback_date():
+def get_lookback_date(tz_name=None):
     """Return the first-run baseline window start.
 
-    Now in the configured TIMEZONE (not server-local time), minus
+    Now in the chosen timezone for this cycle (explicit TIMEZONE, else
+    the user's Roundcube preference, else UTC — see due_dates), minus
     LOOKBACK_DAYS. Only used before this user has processed any mail (see
     fetch_new_emails); afterwards the search is by UID baseline, not date,
     so mail that aged past the lookback during an outage is not stranded.
+    With no tz_name, due_dates' default (explicit env var, else UTC) applies.
     """
     from due_dates import get_timezone
 
-    now_tz = datetime.now(timezone.utc).astimezone(get_timezone())
+    now_tz = datetime.now(timezone.utc).astimezone(get_timezone(tz_name))
     return now_tz - timedelta(days=Config.LOOKBACK_DAYS)

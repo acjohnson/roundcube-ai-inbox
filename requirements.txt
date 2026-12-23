@@ -4,3 +4,4 @@ requests>=2.31
 beautifulsoup4>=4.12
 lxml>=5.0
 tzdata>=2024.1
+phpserialize>=1.3

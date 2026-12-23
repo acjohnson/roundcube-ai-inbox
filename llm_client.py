@@ -72,12 +72,16 @@ JSON format:
 If there are no changes, respond with an empty array: []"""
 
 
-def call_llm(current_items, new_emails, today=None):
+def call_llm(current_items, new_emails, today=None, timezone_name=None):
     """Multi-pass LLM call: triage then reconcile.
 
-    ``today`` is a ``date`` in the configured timezone; computed from
-    TIMEZONE when not supplied. Raises LLMResponseError (or a transport
-    error) on failure -- callers must not treat that as "nothing to do".
+    ``today`` is a ``date`` in ``timezone_name`` (the timezone chosen for
+    this cycle — explicit TIMEZONE, else the user's Roundcube preference,
+    else UTC; see due_dates.choose_timezone). When today is not supplied
+    it is computed in timezone_name (or the explicit env var / UTC when
+    timezone_name is also omitted). Raises LLMResponseError (or a
+    transport error) on failure -- callers must not treat that as
+    "nothing to do".
     """
     if not new_emails:
         return []
@@ -90,7 +94,8 @@ def call_llm(current_items, new_emails, today=None):
         return []
 
     # Pass 2: Reconcile — produce actions from relevant emails
-    actions = _reconcile(current_items, relevant_emails, today=today)
+    actions = _reconcile(current_items, relevant_emails, today=today,
+                         timezone_name=timezone_name)
     log.info("Reconcile: %d actions", len(actions))
     return actions
 
@@ -107,9 +112,10 @@ def _triage(new_emails):
     return relevant
 
 
-def _reconcile(current_items, relevant_emails, today=None):
+def _reconcile(current_items, relevant_emails, today=None, timezone_name=None):
     """Pass 2: Ask LLM to reconcile items based on relevant emails."""
-    user_prompt = _build_reconcile_prompt(current_items, relevant_emails, today=today)
+    user_prompt = _build_reconcile_prompt(
+        current_items, relevant_emails, today=today, timezone_name=timezone_name)
     content = _chat(RECONCILE_SYSTEM_PROMPT, user_prompt)
     return _parse_actions(content)
 
@@ -176,17 +182,27 @@ def _format_due_date(value):
     return value.strftime("%Y-%m-%d") if hasattr(value, "strftime") else str(value)
 
 
-def _build_reconcile_prompt(current_items, relevant_emails, today=None):
-    """Build the reconcile prompt with full email bodies for relevant emails only."""
+def _build_reconcile_prompt(current_items, relevant_emails, today=None, timezone_name=None):
+    """Build the reconcile prompt with full email bodies for relevant emails only.
+
+    ``timezone_name`` is the timezone chosen for this cycle (it may come
+    from the user's Roundcube preferences, not just the TIMEZONE env
+    var) and is printed in the prompt; it defaults to the explicit env
+    var, else UTC.
+    """
+    if timezone_name:
+        tz_label = timezone_name
+    else:
+        tz_label = (Config.TIMEZONE or "").strip() or "UTC"
     if today is None:
-        today = today_in_timezone()
+        today = today_in_timezone(timezone_name)
     # Accept a datetime for convenience in tests/callers.
     if isinstance(today, datetime):
         today = today.date()
 
     parts = [
         f"Today's date is {today.isoformat()} ({today.strftime('%A')}), "
-        f"timezone {Config.TIMEZONE}.",
+        f"timezone {tz_label}.",
         "Resolve relative dates in each email against that email's own date.",
         "",
     ]

@@ -93,3 +93,78 @@ def test_today_naive_now_raises():
 def test_get_timezone_default_from_config(monkeypatch):
     monkeypatch.setattr("config.Config.TIMEZONE", "America/Chicago")
     assert str(due_dates.get_timezone()) == "America/Chicago"
+
+
+def test_get_timezone_unset_config_defaults_utc(monkeypatch):
+    monkeypatch.setattr("config.Config.TIMEZONE", "")
+    assert str(due_dates.get_timezone()) == "UTC"
+    assert str(due_dates.get_timezone("")) == "UTC"
+
+
+def test_parse_roundcube_preferences_valid():
+    import phpserialize
+
+    raw = phpserialize.dumps({
+        "ai_inbox_timezone": "America/Chicago",
+        "timezone": "auto",
+        "nested": {"a": 1},
+    })
+    expected = {"ai_inbox_timezone": "America/Chicago", "timezone": "auto",
+                "nested": {"a": 1}}
+    assert due_dates.parse_roundcube_preferences(raw) == expected
+    assert due_dates.parse_roundcube_preferences(raw.decode("utf-8")) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    None,
+    "",
+    b"",
+    "not serialized at all",
+    b"a:1:{s:3:\"foo\";",                 # truncated
+    b'O:7:"SomeClass":0:{}',               # PHP object: must be rejected
+    b'a:1:{s:3:"foo";O:1:"X":0:{}}',       # nested object: rejected
+    b's:5:"hello";',                       # valid serialization, not an array
+    b'N;',                                 # PHP null
+    12345,                                 # wrong type entirely
+    ["timezone"],
+])
+def test_parse_roundcube_preferences_corrupt_is_empty(raw):
+    assert due_dates.parse_roundcube_preferences(raw) == {}
+
+
+def test_choose_timezone_explicit_wins():
+    name, source = due_dates.choose_timezone(
+        "America/Chicago", {"ai_inbox_timezone": "Europe/Paris"})
+    assert name == "America/Chicago"
+    assert source == "TIMEZONE env var"
+
+
+def test_choose_timezone_explicit_invalid_raises():
+    with pytest.raises(ValueError, match="Unknown TIMEZONE"):
+        due_dates.choose_timezone("Not/AZone", {"ai_inbox_timezone": "Europe/Paris"})
+
+
+@pytest.mark.parametrize("explicit,prefs,expected_name,expected_source_part", [
+    ("", {"ai_inbox_timezone": "Europe/Paris", "timezone": "Asia/Tokyo"},
+     "Europe/Paris", "ai_inbox_timezone"),
+    ("   ", {"ai_inbox_timezone": "Europe/Paris"}, "Europe/Paris", "ai_inbox_timezone"),
+    (None, {"ai_inbox_timezone": "Not/AZone", "timezone": "Asia/Tokyo"},
+     "Asia/Tokyo", "'timezone'"),
+    (None, {"timezone": "Asia/Tokyo"}, "Asia/Tokyo", "'timezone'"),
+    (None, {"ai_inbox_timezone": "auto", "timezone": "Asia/Tokyo"},
+     "Asia/Tokyo", "'timezone'"),
+    (None, {"timezone": "auto"}, "UTC", "default"),
+    (None, {"timezone": "AUTO"}, "UTC", "default"),
+    (None, {}, "UTC", "default"),
+    (None, None, "UTC", "default"),
+    (None, {"ai_inbox_timezone": "", "timezone": "  "}, "UTC", "default"),
+    (None, {"ai_inbox_timezone": 123, "timezone": ["Europe/Paris"]}, "UTC", "default"),
+    (None, {"ai_inbox_timezone": b"Europe/Paris"}, "Europe/Paris", "ai_inbox_timezone"),
+    (None, {b"ai_inbox_timezone": "Europe/Paris"}, "Europe/Paris", "ai_inbox_timezone"),
+    (None, {"ai_inbox_timezone": "Not/AZone"}, "UTC", "default"),
+    (None, {"ai_inbox_timezone": " Europe/Paris "}, "Europe/Paris", "ai_inbox_timezone"),
+])
+def test_choose_timezone_sources_and_fallbacks(explicit, prefs, expected_name, expected_source_part):
+    name, source = due_dates.choose_timezone(explicit, prefs)
+    assert name == expected_name
+    assert expected_source_part in source

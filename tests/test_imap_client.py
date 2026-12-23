@@ -135,3 +135,49 @@ def test_parse_email_strips_uid_prefix():
     raw = b"[UID 9] " + make_raw_email(9)
     email = imap_client._parse_email({9: {1: raw}}, 9)
     assert email["subject"] == "Email 9"
+
+
+def test_fetch_email_headers_batches_peek_and_readonly(fake_imap):
+    fake_imap.reset([101, 102, 103])
+    fake_imap.messages[101] = (
+        b"Subject: Hello 101\r\nFrom: Alice <a@example.com>\r\n\r\nBody\r\n")
+    fake_imap.messages[102] = (
+        b"Subject: Hello 102\r\nFrom: Bob <b@example.com>\r\n\r\nBody\r\n")
+
+    headers = imap_client.fetch_email_headers([101, 999, 102], batch_size=2)
+
+    # 999 is gone from the mailbox: absent, not a mismatch.
+    assert headers == {
+        "101": {"subject": "Hello 101", "sender": "Alice <a@example.com>"},
+        "102": {"subject": "Hello 102", "sender": "Bob <b@example.com>"},
+    }
+    # Batched (2 + 1), headers-only via BODY.PEEK (does not mark read),
+    # on a readonly folder selection.
+    assert fake_imap.fetch_calls == [
+        ([101, 999], ["BODY.PEEK[HEADER]"]),
+        ([102], ["BODY.PEEK[HEADER]"]),
+    ]
+    assert fake_imap.select_calls == [("INBOX", True)]
+
+
+def test_fetch_email_headers_parsed_same_way_as_stored(fake_imap):
+    fake_imap.reset([55])
+    raw = (b"Subject: =?UTF-8?Q?Caf=C3=A9?= meeting\r\n"
+           b"From: =?UTF-8?Q?J=C3=BCrgen?= <j@example.com>\r\n\r\nBody\r\n")
+    fake_imap.messages[55] = raw
+    stored = imap_client._parse_email({55: {1: raw}}, 55)
+    headers = imap_client.fetch_email_headers([55])
+    assert headers["55"] == {"subject": stored["subject"], "sender": stored["sender"]}
+    assert "Café" in headers["55"]["subject"]
+
+
+def test_fetch_email_headers_empty_uids_no_imap(fake_imap):
+    assert imap_client.fetch_email_headers([]) == {}
+    assert fake_imap.fetch_calls == []
+
+
+def test_fetch_email_headers_dedupes_and_invalid_batch_size(fake_imap):
+    fake_imap.reset([1, 2])
+    headers = imap_client.fetch_email_headers([1, 1, "2", 1], batch_size=0)
+    assert set(headers) == {"1", "2"}
+    assert fake_imap.fetch_calls == [([1, "2"], ["BODY.PEEK[HEADER]"])]

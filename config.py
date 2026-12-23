@@ -1,10 +1,24 @@
 import os
 
 
-def _env_bool(value, default=False):
+def _env_backfill_mode(value):
+    """Normalise BACKFILL_NULL_USER_ROWS to "auto"|"true"|"false".
+
+    Default (unset/empty) is "auto". The historic boolean spellings keep
+    their meaning: true/1/yes/on -> "true", false/0/no/off -> "false".
+    """
     if value is None:
-        return default
-    return value.strip().lower() in ("true", "1", "yes", "on")
+        return "auto"
+    mode = value.strip().lower()
+    if mode in ("", "auto"):
+        return "auto"
+    if mode in ("true", "1", "yes", "on"):
+        return "true"
+    if mode in ("false", "0", "no", "off"):
+        return "false"
+    raise ValueError(
+        f"Invalid BACKFILL_NULL_USER_ROWS {value!r}: expected 'auto', 'true' or 'false'"
+    )
 
 
 class Config:
@@ -43,15 +57,19 @@ class Config:
     # Optional prefix for the `users` table ONLY (ai_inbox_* tables are
     # always unprefixed). E.g. "rc_" if Roundcube is installed with a prefix.
     ROUNDCUBE_DB_PREFIX = os.environ.get("ROUNDCUBE_DB_PREFIX", "")
-    # Opt-in one-off backfill: assign pre-existing rows whose user_id IS NULL
-    # (written before user ownership existed) to this worker's resolved user.
-    # Only safe if this worker's mailbox was the only writer to the database;
-    # see README "Upgrading". Default off.
-    BACKFILL_NULL_USER_ROWS = _env_bool(os.environ.get("BACKFILL_NULL_USER_ROWS"), default=False)
+    # Backfill of pre-ownership rows whose user_id IS NULL (written before
+    # user ownership existed). Default "auto": claim them for the resolved
+    # user only when that is provably safe (single Roundcube user, or the
+    # stored INBOX email headers match this mailbox — see worker.py).
+    # "true" claims unconditionally (only safe if this worker's mailbox was
+    # the only writer to the database); "false" never claims. Default auto.
+    BACKFILL_NULL_USER_ROWS = _env_backfill_mode(os.environ.get("BACKFILL_NULL_USER_ROWS"))
 
-    # What "today" means for due dates / due buckets (IANA name, e.g.
-    # "America/Chicago"). Default UTC.
-    TIMEZONE = os.environ.get("TIMEZONE", "UTC") or "UTC"
+    # Explicit timezone override (IANA name, e.g. "America/Chicago"). Empty
+    # means NOT explicitly set: the worker then uses the resolved user's
+    # Roundcube preferences (ai_inbox_timezone, then timezone unless
+    # "auto"), falling back to UTC. See due_dates.choose_timezone.
+    TIMEZONE = os.environ.get("TIMEZONE", "").strip()
 
     # Processing
     # First-run baseline window only; after a user has processed mail the
