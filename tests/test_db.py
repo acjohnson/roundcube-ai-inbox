@@ -955,8 +955,14 @@ def test_auto_backfill_single_user_real_db(clean_db, monkeypatch):
     assert _null_count(clean_db, "ai_inbox_items") == 0
     assert clean_db.query(
         "SELECT user_id FROM ai_inbox_emails WHERE uid='100'")[0]["user_id"] == alice
-    # Claimed before processed was read: email 100 not processed again.
-    assert db_module.get_active_items(alice) == []
+    # Claimed before processed was read: email 100 was not fetched/processed
+    # again (the fake fetch returns [] once 100 is in the exclude set), so
+    # the only active item is the claimed legacy one and no new item was added.
+    items = db_module.get_active_items(alice)
+    assert [i["title"] for i in items] == ["legacy"]
+    processed = clean_db.query(
+        "SELECT uid FROM ai_inbox_emails WHERE user_id=%s", (alice,))
+    assert [r["uid"] for r in processed] == ["100"]
 
 
 def test_auto_backfill_matching_mailbox_real_db_and_twice(clean_db, monkeypatch):
