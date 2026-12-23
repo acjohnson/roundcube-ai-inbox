@@ -521,7 +521,8 @@ def test_claim_null_user_rows_assigns_all_tables(clean_db):
 
     counts = db_module.claim_null_user_rows(alice)
 
-    assert counts == {"ai_inbox_emails": 1, "ai_inbox_items": 1, "ai_inbox_runs": 1}
+    assert counts == {"ai_inbox_emails": 1, "ai_inbox_items": 1, "ai_inbox_runs": 1,
+                      "deleted_duplicate_emails": 0}
     assert clean_db.query("SELECT user_id FROM ai_inbox_emails ORDER BY uid") == [
         {"user_id": alice}, {"user_id": bob}]
     # Idempotent: nothing left to claim.
