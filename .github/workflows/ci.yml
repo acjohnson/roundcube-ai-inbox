@@ -41,6 +41,7 @@ jobs:
         if: always()
         run: |
           { echo '## pytest output'; echo '```'; tail -n 300 pytest-output.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^(FAILED|ERROR)' pytest-output.txt | while IFS= read -r line; do echo "::error title=pytest failure::$line"; done || true
 
   docker-image:
     runs-on: ubuntu-latest
