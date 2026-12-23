@@ -46,6 +46,7 @@ def init_db():
             due_bucket VARCHAR(50) NOT NULL DEFAULT 'other',
             status VARCHAR(20) NOT NULL DEFAULT 'active',
             source_uid VARCHAR(255),
+            source_folder VARCHAR(255) DEFAULT 'INBOX',
             source_subject TEXT,
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
@@ -64,6 +65,20 @@ def init_db():
             error TEXT
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     """)
+    # Migration: add source_folder to existing ai_inbox_items table
+    cur.execute(
+        "SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'ai_inbox_items' AND COLUMN_NAME = 'source_folder'",
+        (Config.DB_NAME,),
+    )
+    row = cur.fetchone()
+    if row and row["cnt"] == 0:
+        cur.execute(
+            "ALTER TABLE ai_inbox_items ADD COLUMN source_folder VARCHAR(255) DEFAULT 'INBOX' "
+            "AFTER source_uid"
+        )
+        log.info("Migration: added source_folder column to ai_inbox_items")
+
     conn.commit()
     cur.close()
     conn.close()
@@ -98,7 +113,7 @@ def get_active_items():
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, title, description, due_bucket, status, source_uid, source_subject "
+        "SELECT id, title, description, due_bucket, status, source_uid, source_folder, source_subject "
         "FROM ai_inbox_items WHERE status = 'active' ORDER BY due_bucket, updated_at DESC"
     )
     items = cur.fetchall()
@@ -119,13 +134,14 @@ def apply_actions(actions):
 
         if op == "add":
             cur.execute(
-                """INSERT INTO ai_inbox_items (title, description, due_bucket, status, source_uid, source_subject)
-                   VALUES (%s, %s, %s, 'active', %s, %s)""",
+                """INSERT INTO ai_inbox_items (title, description, due_bucket, status, source_uid, source_folder, source_subject)
+                   VALUES (%s, %s, %s, 'active', %s, %s, %s)""",
                 (
                     action.get("title", ""),
                     action.get("description"),
                     action.get("due_bucket", "other"),
                     action.get("source_uid"),
+                    action.get("source_folder", "INBOX"),
                     action.get("source_subject"),
                 ),
             )

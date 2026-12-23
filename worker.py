@@ -77,6 +77,12 @@ def run_once():
         # Call LLM
         actions = llm_client.call_llm(current_items, new_emails)
 
+        # Enrich add actions with source_folder (LLM doesn't know IMAP folder names)
+        if actions:
+            for action in actions:
+                if action.get("op", "").lower() == "add" and not action.get("source_folder"):
+                    action["source_folder"] = Config.IMAP_FOLDER
+
         # Apply actions
         if actions:
             counts = db.apply_actions(actions)
