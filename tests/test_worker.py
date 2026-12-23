@@ -42,6 +42,8 @@ class FakeDB:
         self.resolve_error = None
         self.apply_error = None
         self.claimed = []
+        self.prune_calls = []
+        self.prune_error = None
         # Timezone / auto-backfill state
         self.preferences = {}
         self.null_counts = {"ai_inbox_emails": 0, "ai_inbox_items": 0, "ai_inbox_runs": 0}
@@ -57,6 +59,15 @@ class FakeDB:
         if self.resolve_error:
             raise self.resolve_error
         return self.resolve_result
+
+    def prune_old_rows(self, user_id, *, runs_days=0, items_days=0, emails_days=0, today=None):
+        self.events.append("prune")
+        self.prune_calls.append({
+            "user_id": user_id, "runs_days": runs_days,
+            "items_days": items_days, "emails_days": emails_days, "today": today})
+        if self.prune_error:
+            raise self.prune_error
+        return {"ai_inbox_runs": 0, "ai_inbox_items": 0, "ai_inbox_emails": 0}
 
     def claim_null_user_rows(self, user_id):
         self.events.append("claim")
@@ -118,9 +129,6 @@ class FakeDB:
         return [dict(i) for i in self.items
                 if i["user_id"] == user_id]
 
-    def record_email(self, *args, **kwargs):  # must NOT be used by worker now
-        raise AssertionError("worker must not record emails outside the transaction")
-
     def apply_actions_and_record_emails(self, actions, emails, user_id, folder,
                                         valid_item_ids=None, batch_uids=None, today=None):
         self.events.append(("apply_and_record", actions, [e["uid"] for e in emails],
@@ -147,13 +155,14 @@ def harness(monkeypatch):
     monkeypatch.setattr(worker.db, "null_owner_email_folders", fake_db.null_owner_email_folders)
     monkeypatch.setattr(worker.db, "get_null_owner_emails", fake_db.get_null_owner_emails)
     monkeypatch.setattr(worker, "_last_timezone_choice", None)
+    monkeypatch.setattr(worker, "_last_prune_date", None)
+    monkeypatch.setattr(worker.db, "prune_old_rows", fake_db.prune_old_rows)
     monkeypatch.setattr(worker, "_last_auto_claim_skip_reason", None)
     monkeypatch.setattr(worker.db, "start_run", fake_db.start_run)
     monkeypatch.setattr(worker.db, "finish_run", fake_db.finish_run)
     monkeypatch.setattr(worker.db, "recalculate_due_buckets", fake_db.recalculate_due_buckets)
     monkeypatch.setattr(worker.db, "get_processed_uids", fake_db.get_processed_uids)
     monkeypatch.setattr(worker.db, "get_active_items", fake_db.get_active_items)
-    monkeypatch.setattr(worker.db, "record_email", fake_db.record_email)
     monkeypatch.setattr(worker.db, "apply_actions_and_record_emails",
                         fake_db.apply_actions_and_record_emails)
 
@@ -660,3 +669,50 @@ def test_build_id_git_fallback_then_unknown(monkeypatch):
 
     monkeypatch.setattr(worker.subprocess, "run", boom)
     assert worker._build_id() == "unknown"
+
+
+# --- Retention pruning ------------------------------------------------------
+
+def test_prune_runs_once_per_day_with_configured_days(harness, monkeypatch):
+    fake_db, state = harness
+    monkeypatch.setattr(Config, "RUNS_RETENTION_DAYS", 30)
+    monkeypatch.setattr(Config, "ITEMS_RETENTION_DAYS", 0)
+    monkeypatch.setattr(Config, "EMAILS_RETENTION_DAYS", 365)
+    state["emails"] = [make_email(100)]
+    state["llm_actions"] = []
+
+    worker.run_once()
+    worker.run_once()
+
+    assert len(fake_db.prune_calls) == 1
+    call = fake_db.prune_calls[0]
+    assert call["user_id"] == ALICE
+    assert (call["runs_days"], call["items_days"], call["emails_days"]) == (30, 0, 365)
+    assert call["today"] == TODAY
+
+    # Next day (stale latch): prune runs again.
+    worker._last_prune_date = date(2026, 1, 14)
+    worker.run_once()
+    assert len(fake_db.prune_calls) == 2
+
+
+def test_prune_skipped_when_all_retention_disabled(harness, monkeypatch):
+    fake_db, _state = harness
+    monkeypatch.setattr(Config, "RUNS_RETENTION_DAYS", 0)
+    monkeypatch.setattr(Config, "ITEMS_RETENTION_DAYS", 0)
+    monkeypatch.setattr(Config, "EMAILS_RETENTION_DAYS", 0)
+    worker.run_once()
+    assert fake_db.prune_calls == []
+
+
+def test_prune_failure_does_not_fail_run(harness, monkeypatch):
+    fake_db, state = harness
+    fake_db.prune_error = RuntimeError("delete failed")
+    state["emails"] = [make_email(100)]
+    state["llm_actions"] = []
+
+    worker.run_once()
+
+    assert state["llm_calls"]  # mail still processed
+    run = list(fake_db.runs.values())[0]
+    assert run["error"] is None

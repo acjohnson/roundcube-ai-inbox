@@ -143,6 +143,15 @@ def clean_db(mariadb_available, monkeypatch):
         finally:
             c.close()
 
+    def record_email(user_id, uid, folder, subject, sender, date):
+        # Test seeding only (the worker records emails inside its apply
+        # transaction; db.record_email used to live in db.py for this).
+        execute(
+            "INSERT IGNORE INTO ai_inbox_emails "
+            "(user_id, uid, folder, subject, sender, date) VALUES (%s,%s,%s,%s,%s,%s)",
+            (user_id, str(uid), folder, subject, sender, date),
+        )
+
     def get_item(item_id):
         c = connect()
         try:
@@ -173,6 +182,7 @@ def clean_db(mariadb_available, monkeypatch):
 
     return SimpleNamespace(
         connect=connect, seed_user=seed_user, add_item_raw=add_item_raw,
+        record_email=record_email,
         get_item=get_item, query=query, execute=execute, db=db_module,
     )
 

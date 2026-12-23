@@ -34,6 +34,10 @@ data:
   # "auto"), else UTC. Add TIMEZONE only to override for this worker,
   # e.g. TIMEZONE: "America/Chicago".
   LOOKBACK_DAYS: "7"
+  # Daily retention pruning (0 = keep forever). See README "Retention".
+  RUNS_RETENTION_DAYS: "90"
+  ITEMS_RETENTION_DAYS: "365"
+  EMAILS_RETENTION_DAYS: "365"
   POLL_INTERVAL: "900"
   MAX_EMAILS_PER_RUN: "50"
   MAX_EMAIL_CHARS: "3000"

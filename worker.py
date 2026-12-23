@@ -20,6 +20,7 @@ log = logging.getLogger("ai-inbox")
 _shutdown = False
 _last_timezone_choice = None  # (tz_name, source) last logged
 _last_auto_claim_skip_reason = None  # last auto-backfill skip reason logged
+_last_prune_date = None  # date retention pruning last ran (per worker process)
 
 
 def _build_id():
@@ -263,6 +264,7 @@ def _maybe_claim_null_user_rows(user_id):
 
 def run_once():
     """Execute one processing cycle for this worker's mailbox/user."""
+    global _last_prune_date
     # Resolve ownership first. If the Roundcube user does not exist yet
     # (created at first login) or is ambiguous, do not guess and do not
     # process any mail -- try again next cycle. No run row is written,
@@ -304,6 +306,29 @@ def run_once():
         # the auto IMAP check fails, this raises and the run is recorded
         # failed (mail is retried next cycle, unprocessed).
         _maybe_claim_null_user_rows(user_id)
+
+        # Daily retention pruning (best-effort housekeeping): runs once
+        # per day, scoped to this user. A failure is logged and retried
+        # tomorrow -- it must never block mail processing, so it is
+        # caught here rather than failing the run like claim errors do.
+        if today != _last_prune_date and (
+            Config.RUNS_RETENTION_DAYS
+            or Config.ITEMS_RETENTION_DAYS
+            or Config.EMAILS_RETENTION_DAYS
+        ):
+            try:
+                db.prune_old_rows(
+                    user_id,
+                    runs_days=Config.RUNS_RETENTION_DAYS,
+                    items_days=Config.ITEMS_RETENTION_DAYS,
+                    emails_days=Config.EMAILS_RETENTION_DAYS,
+                    today=today,
+                )
+            except Exception:
+                log.exception(
+                    "Retention prune failed for user_id=%s; will retry tomorrow", user_id
+                )
+            _last_prune_date = today
 
         # Refresh due buckets every cycle: before the "no emails" / "no new
         # emails" early returns below, and before IMAP/LLM calls that might
@@ -401,6 +426,9 @@ def main():
              (Config.TIMEZONE or "").strip() or "<unset>",
              Config.BACKFILL_NULL_USER_ROWS)
     log.info("  Poll interval: %ds, Lookback: %d days", Config.POLL_INTERVAL, Config.LOOKBACK_DAYS)
+    log.info("  Retention (days, 0=forever): runs=%d items=%d emails=%d",
+             Config.RUNS_RETENTION_DAYS, Config.ITEMS_RETENTION_DAYS,
+             Config.EMAILS_RETENTION_DAYS)
 
     _init_db_with_retry()
 

@@ -115,6 +115,9 @@ Merge the `ai-inbox` service from `docker-compose.yml` into your existing compos
 | `BACKFILL_NULL_USER_ROWS` | `auto` | How to handle pre-existing `user_id IS NULL` rows. `auto` (default): claim them only when provably this mailbox's (single Roundcube user, or stored emails match this mailbox's headers) — see "Upgrading". `true`: always assign them to this worker's user. `false`: never |
 | `TIMEZONE` | *(unset)* | Optional explicit IANA timezone defining "today" for due dates/buckets, e.g. `America/Chicago`. When unset, the timezone comes from the user's Roundcube preferences, then `UTC`. See "Timezone" |
 | `LOOKBACK_DAYS` | `7` | First-run baseline window: on a user's first run only mail newer than this is imported. After that, only mail newer than the newest processed UID is fetched — new arrivals regardless of age, so a backlog that ages past this window during an outage is not stranded; older unprocessed holes below that watermark are left alone (the worker is not a history importer) |
+| `RUNS_RETENTION_DAYS` | `90` | Daily pruning: delete this user's run-history rows older than N days. `0` = keep forever |
+| `ITEMS_RETENTION_DAYS` | `365` | Daily pruning: delete this user's completed/cancelled items older than N days (active items are never pruned). `0` = keep forever |
+| `EMAILS_RETENTION_DAYS` | `365` | Daily pruning: delete this user's processed-email records older than N days, keeping each folder's newest-UID watermark row. `0` = keep forever |
 | `POLL_INTERVAL` | `900` | Seconds between runs |
 | `MAX_EMAILS_PER_RUN` | `50` | Max emails processed per cycle (oldest unprocessed first) |
 | `MAX_EMAIL_CHARS` | `3000` | Per-email body truncation for the LLM |
@@ -156,6 +159,14 @@ ROUNDCUBEMAIL_PLUGINS=archive,zipdownload,password,ai_inbox
 - `ai_inbox_runs` — run history for debugging (per `user_id`)
 
 Tables are created automatically on first run; existing tables are migrated in place (idempotently) on startup.
+
+**Retention:** once a day the worker prunes aged-out rows belonging to its
+user (see the `*_RETENTION_DAYS` env vars): run history older than 90
+days, completed/cancelled items older than 365 days (active items are
+never pruned), and processed-email records older than 365 days — except
+each folder's newest-UID row, which anchors the fetch watermark. Set a
+variable to `0` to disable pruning for that table. Unclaimed NULL-owner
+rows are never pruned.
 
 The plugin (separate repo) reads `due_bucket`, so the worker keeps it
 correct: it is computed in code from `due_date` relative to today in

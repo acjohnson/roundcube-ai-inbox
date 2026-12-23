@@ -54,6 +54,19 @@ class Config:
     # value. Empty for source runs (worker then falls back to git).
     BUILD_COMMIT = os.environ.get("BUILD_COMMIT", "")
 
+    # Retention / pruning of aged-out rows for this worker's user,
+    # run once per day (see worker.run_once / db.prune_old_rows). Each
+    # is a number of days; 0 disables pruning for that table.
+    # - Runs are pure history: pruned aggressively.
+    # - Items: only non-active (completed/cancelled) rows are pruned;
+    #   active items are never touched, however old.
+    # - Processed emails: rows older than this are pruned except each
+    #   folder's newest-UID row, which preserves the fetch watermark.
+    # NULL-owner (unclaimed) rows are never pruned.
+    RUNS_RETENTION_DAYS = max(0, int(os.environ.get("RUNS_RETENTION_DAYS", "90")))
+    ITEMS_RETENTION_DAYS = max(0, int(os.environ.get("ITEMS_RETENTION_DAYS", "365")))
+    EMAILS_RETENTION_DAYS = max(0, int(os.environ.get("EMAILS_RETENTION_DAYS", "365")))
+
     # Roundcube user ownership. This worker serves exactly one mailbox;
     # user_id is resolved from Roundcube's `users` table in the same DB.
     # ROUNDCUBE_USER defaults to IMAP_USER when unset/empty.
