@@ -73,6 +73,15 @@ where it came from) is logged whenever it changes. Normally you don't set
 make build
 ```
 
+The build stamps the current git commit into the image; the worker logs
+it at startup (`Build: <short-hash>`), so you can tell which version a
+running pod/container is. With plain `docker build`/`docker compose
+build`, pass it explicitly:
+`--build-arg BUILD_COMMIT=$(git rev-parse HEAD)`. A runtime
+`BUILD_COMMIT` env var overrides the baked value (e.g. for
+registry-built images); source runs fall back to `git rev-parse` in the
+checkout, else `unknown`.
+
 ### 2. Add to your docker-compose
 
 Merge the `ai-inbox` service from `docker-compose.yml` into your existing compose file (one service per mailbox, see above).

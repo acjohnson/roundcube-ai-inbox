@@ -17,7 +17,14 @@
 
 services:
   ai-inbox:
-    build: .
+    build:
+      context: .
+      args:
+        # Stamp the image with the commit being built (logged at worker
+        # startup). `make build` does this automatically; with plain
+        # `docker compose build`, export it first:
+        #   BUILD_COMMIT=$(git rev-parse HEAD) docker compose build
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
     image: registry.example.com/ai-inbox:latest
     container_name: ai-inbox
     restart: unless-stopped

@@ -1,5 +1,6 @@
 import logging
 import signal
+import subprocess
 import sys
 import time
 
@@ -19,6 +20,32 @@ log = logging.getLogger("ai-inbox")
 _shutdown = False
 _last_timezone_choice = None  # (tz_name, source) last logged
 _last_auto_claim_skip_reason = None  # last auto-backfill skip reason logged
+
+
+def _build_id():
+    """Short commit hash (or version string) identifying this build.
+
+    BUILD_COMMIT is baked into the Docker image at build time
+    (Dockerfile ARG; Makefile/CI pass the git SHA) -- a full SHA is
+    shown shortened to 12 chars. For source runs from a checkout, falls
+    back to ``git rev-parse --short HEAD``; otherwise "unknown" (the
+    slim image has no git CLI, by design).
+    """
+    raw = (getattr(Config, "BUILD_COMMIT", "") or "").strip()
+    if raw:
+        if len(raw) > 12 and all(c in "0123456789abcdef" for c in raw.lower()):
+            return raw[:12]
+        return raw
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
 
 
 def _handle_signal(signum, frame):
@@ -363,6 +390,7 @@ def run_once():
 
 def main():
     log.info("AI Inbox worker starting")
+    log.info("  Build: %s", _build_id())
     log.info("  IMAP: %s@%s:%d/%s", Config.IMAP_USER, Config.IMAP_HOST, Config.IMAP_PORT, Config.IMAP_FOLDER)
     log.info("  Roundcube user: %s (mail_host=%r, db_prefix=%r)",
              Config.ROUNDCUBE_USER, Config.ROUNDCUBE_MAIL_HOST, Config.ROUNDCUBE_DB_PREFIX)

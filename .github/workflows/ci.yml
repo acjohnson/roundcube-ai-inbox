@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build image
-        run: docker build -t ai-inbox:test .
+        run: docker build -t ai-inbox:test --build-arg BUILD_COMMIT=${{ github.sha }} .
       # python:3.12-slim has no system tzdata; the tzdata pip package in
       # requirements.txt must make ZoneInfo work for TIMEZONE.
       - name: Verify timezone database works in the slim image

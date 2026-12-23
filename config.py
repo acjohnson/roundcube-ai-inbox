@@ -47,6 +47,13 @@ class Config:
     DB_USER = os.environ.get("DB_USER", "roundcube")
     DB_PASSWORD = os.environ.get("DB_PASSWORD", "")
 
+    # Build identification, baked into the Docker image at build time
+    # (Dockerfile ARG BUILD_COMMIT; Makefile/CI pass the git SHA) and
+    # logged at startup so a running pod's version is identifiable from
+    # its logs. A runtime env var of the same name overrides the baked
+    # value. Empty for source runs (worker then falls back to git).
+    BUILD_COMMIT = os.environ.get("BUILD_COMMIT", "")
+
     # Roundcube user ownership. This worker serves exactly one mailbox;
     # user_id is resolved from Roundcube's `users` table in the same DB.
     # ROUNDCUBE_USER defaults to IMAP_USER when unset/empty.

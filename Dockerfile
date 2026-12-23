@@ -1,5 +1,10 @@
 FROM python:3.12-slim
 
+# Build identification baked into the image (Makefile/CI pass the git
+# SHA as --build-arg BUILD_COMMIT=...); logged at worker startup.
+ARG BUILD_COMMIT=
+ENV BUILD_COMMIT=${BUILD_COMMIT}
+
 WORKDIR /app
 
 COPY requirements.txt .
