@@ -1221,3 +1221,62 @@ def test_init_db_widens_narrow_run_error_column(clean_db):
         "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ai_inbox_runs' "
         "AND COLUMN_NAME = 'error'")
     assert rows[0]["ct"] == "text"
+
+
+def test_prune_old_rows_runs_and_items(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+    old = TODAY - timedelta(days=400)
+    recent = TODAY - timedelta(days=10)
+    clean_db.execute(
+        "INSERT INTO ai_inbox_runs (user_id, started_at) VALUES (%s,%s),(%s,%s),(%s,%s)",
+        (alice, old, alice, recent, bob, old))
+    clean_db.execute(
+        "INSERT INTO ai_inbox_items (user_id, title, status, updated_at) VALUES "
+        "(%s,'done old','completed',%s),(%s,'active old','active',%s),"
+        "(%s,'cancel recent','cancelled',%s),(%s,'bob done old','completed',%s)",
+        (alice, old, alice, old, alice, recent, bob, old))
+
+    # All disabled (0): nothing pruned.
+    assert db_module.prune_old_rows(
+        alice, runs_days=0, items_days=0, emails_days=0, today=TODAY) == {
+            "ai_inbox_runs": 0, "ai_inbox_items": 0, "ai_inbox_emails": 0}
+
+    counts = db_module.prune_old_rows(
+        alice, runs_days=90, items_days=365, emails_days=365, today=TODAY)
+
+    assert counts["ai_inbox_runs"] == 1      # alice's old run only
+    assert counts["ai_inbox_items"] == 1     # completed+old only
+    titles = [r["title"] for r in clean_db.query(
+        "SELECT title FROM ai_inbox_items WHERE user_id=%s ORDER BY title", (alice,))]
+    assert titles == ["active old", "cancel recent"]  # active never pruned
+    # Bob's rows are untouched (pruning is scoped to the resolved user).
+    assert clean_db.query(
+        "SELECT COUNT(*) AS c FROM ai_inbox_runs WHERE user_id=%s", (bob,))[0]["c"] == 1
+    assert clean_db.query(
+        "SELECT COUNT(*) AS c FROM ai_inbox_items WHERE user_id=%s", (bob,))[0]["c"] == 1
+
+
+def test_prune_emails_keeps_watermark_and_recent(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    old = TODAY - timedelta(days=400)
+    recent = TODAY - timedelta(days=10)
+    clean_db.execute(
+        "INSERT INTO ai_inbox_emails (user_id, uid, folder, processed_at) VALUES "
+        "(%s,'100','INBOX',%s),(%s,'200','INBOX',%s),(%s,'300','INBOX',%s),"
+        "(%s,'50','Archive',%s),(NULL,'999','INBOX',%s)",
+        (alice, old, alice, recent, alice, old, alice, old, old))
+
+    counts = db_module.prune_old_rows(alice, emails_days=365, today=TODAY)
+
+    # 100 deleted (old, below the INBOX watermark 300); 300 kept despite
+    # its age (it IS the watermark); 200 kept (recent); 50 kept (Archive
+    # watermark); the NULL-owner row is never touched.
+    assert counts["ai_inbox_emails"] == 1
+    rows = clean_db.query(
+        "SELECT uid, folder FROM ai_inbox_emails WHERE user_id=%s "
+        "ORDER BY folder, CAST(uid AS UNSIGNED)", (alice,))
+    assert [(r["uid"], r["folder"]) for r in rows] == [
+        ("50", "Archive"), ("200", "INBOX"), ("300", "INBOX")]
+    assert clean_db.query(
+        "SELECT COUNT(*) AS c FROM ai_inbox_emails WHERE user_id IS NULL")[0]["c"] == 1

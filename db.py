@@ -3,6 +3,7 @@ import queue
 import re
 import threading
 import time
+from datetime import date, timedelta
 
 import pymysql
 import pymysql.cursors
@@ -579,6 +580,69 @@ def claim_null_user_rows(user_id):
 # --------------------------------------------------------------------------
 # Emails / items queries (always scoped by user_id)
 # --------------------------------------------------------------------------
+
+def prune_old_rows(user_id, *, runs_days=0, items_days=0, emails_days=0, today=None):
+    """Delete aged-out rows belonging to ``user_id`` (retention).
+
+    A ``*_days`` of 0 disables pruning for that table:
+
+    - ``ai_inbox_runs``: ``started_at`` older than the cutoff.
+    - ``ai_inbox_items``: non-active rows with ``updated_at`` older
+      than the cutoff (active items are never pruned, however old).
+    - ``ai_inbox_emails``: ``processed_at`` older than the cutoff,
+      except each folder's newest-UID row, which anchors the fetch
+      watermark (see imap_client.fetch_new_emails).
+
+    NULL-owner rows are never touched -- they may still be claimable
+    by the auto-backfill. ``today`` is the cycle's date in the chosen
+    timezone (worker passes it); cutoffs are midnight at
+    ``today - days``. Returns per-table deleted counts.
+    """
+    if today is None:
+        today = date.today()
+    counts = {"ai_inbox_runs": 0, "ai_inbox_items": 0, "ai_inbox_emails": 0}
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        if runs_days and runs_days > 0:
+            cur.execute(
+                "DELETE FROM ai_inbox_runs WHERE user_id = %s AND started_at < %s",
+                (user_id, today - timedelta(days=runs_days)),
+            )
+            counts["ai_inbox_runs"] = cur.rowcount or 0
+        if items_days and items_days > 0:
+            cur.execute(
+                "DELETE FROM ai_inbox_items WHERE user_id = %s "
+                "AND status <> 'active' AND updated_at < %s",
+                (user_id, today - timedelta(days=items_days)),
+            )
+            counts["ai_inbox_items"] = cur.rowcount or 0
+        if emails_days and emails_days > 0:
+            cutoff = today - timedelta(days=emails_days)
+            cur.execute(
+                "SELECT folder, MAX(CAST(uid AS UNSIGNED)) AS max_uid "
+                "FROM ai_inbox_emails WHERE user_id = %s GROUP BY folder",
+                (user_id,),
+            )
+            watermarks = [(r["folder"], r["max_uid"]) for r in cur.fetchall()]
+            for folder, max_uid in watermarks:
+                cur.execute(
+                    "DELETE FROM ai_inbox_emails WHERE user_id = %s AND folder = %s "
+                    "AND processed_at < %s AND CAST(uid AS UNSIGNED) < %s",
+                    (user_id, folder, cutoff, max_uid),
+                )
+                counts["ai_inbox_emails"] += cur.rowcount or 0
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+    if any(counts.values()):
+        log.info("Pruned aged-out rows for user_id=%s: %s", user_id, counts)
+    return counts
+
 
 def get_processed_uids(user_id, folder):
     """Get all processed email UIDs for this user and folder."""
