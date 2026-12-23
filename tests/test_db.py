@@ -338,10 +338,10 @@ def test_two_users_same_uid_and_folder_stay_separate(clean_db):
     alice = clean_db.seed_user("alice@example.com")
     bob = clean_db.seed_user("bob@example.com")
 
-    db_module.record_email(alice, "100", "INBOX", "For Alice", "a@x", None)
-    db_module.record_email(bob, "100", "INBOX", "For Bob", "b@x", None)
+    clean_db.record_email(alice, "100", "INBOX", "For Alice", "a@x", None)
+    clean_db.record_email(bob, "100", "INBOX", "For Bob", "b@x", None)
     # Duplicate for the same user is ignored; the other user is unaffected.
-    db_module.record_email(alice, "100", "INBOX", "Dup", "a@x", None)
+    clean_db.record_email(alice, "100", "INBOX", "Dup", "a@x", None)
 
     assert db_module.get_processed_uids(alice, "INBOX") == {"100"}
     assert db_module.get_processed_uids(bob, "INBOX") == {"100"}
@@ -350,12 +350,12 @@ def test_two_users_same_uid_and_folder_stay_separate(clean_db):
     assert [(r["user_id"], r["subject"]) for r in rows] == [
         (alice, "For Alice"), (bob, "For Bob")]
 
-    db_module.apply_actions(
-        [{"op": "add", "title": "Alice task", "source_uid": "100"}],
-        alice, valid_item_ids=set(), batch_uids={"100"}, today=TODAY)
-    db_module.apply_actions(
-        [{"op": "add", "title": "Bob task", "source_uid": "100"}],
-        bob, valid_item_ids=set(), batch_uids={"100"}, today=TODAY)
+    db_module.apply_actions_and_record_emails(
+        [{"op": "add", "title": "Alice task", "source_uid": "100"}], [],
+        alice, Config.IMAP_FOLDER, valid_item_ids=set(), batch_uids={"100"}, today=TODAY)
+    db_module.apply_actions_and_record_emails(
+        [{"op": "add", "title": "Bob task", "source_uid": "100"}], [],
+        bob, Config.IMAP_FOLDER, valid_item_ids=set(), batch_uids={"100"}, today=TODAY)
 
     assert [i["title"] for i in db_module.get_active_items(alice)] == ["Alice task"]
     assert [i["title"] for i in db_module.get_active_items(bob)] == ["Bob task"]
@@ -392,9 +392,9 @@ def test_scoped_sql_prevents_cross_user_update_even_if_id_leaked(clean_db):
     bob = clean_db.seed_user("bob@example.com")
     bob_item = clean_db.add_item_raw(bob, "Bob item")
 
-    counts = db_module.apply_actions(
-        [{"op": "cancel", "item_id": bob_item}],
-        alice, valid_item_ids={bob_item}, today=TODAY)
+    counts = db_module.apply_actions_and_record_emails(
+        [{"op": "cancel", "item_id": bob_item}], [],
+        alice, Config.IMAP_FOLDER, valid_item_ids={bob_item}, today=TODAY)
 
     assert counts["cancelled"] == 0
     assert clean_db.get_item(bob_item)["status"] == "active"
@@ -447,8 +447,8 @@ def test_each_invalid_action_skipped_valid_ones_applied(clean_db, caplog):
     ]
 
     with caplog.at_level(logging.WARNING, logger="db"):
-        counts = db_module.apply_actions(
-            actions, alice, valid_item_ids={item_a, item_c, item_d},
+        counts = db_module.apply_actions_and_record_emails(
+            actions, [], alice, Config.IMAP_FOLDER, valid_item_ids={item_a, item_c, item_d},
             batch_uids={"100", "101"}, today=TODAY)
 
     assert counts == {"added": 2, "updated": 1, "cancelled": 1, "completed": 1}
@@ -484,25 +484,25 @@ def test_update_changes_only_provided_fields(clean_db):
         due_bucket="this_week")
 
     # description only
-    db_module.apply_actions(
-        [{"op": "update", "item_id": item, "description": "new desc"}],
-        alice, valid_item_ids={item}, today=TODAY)
+    db_module.apply_actions_and_record_emails(
+        [{"op": "update", "item_id": item, "description": "new desc"}], [],
+        alice, Config.IMAP_FOLDER, valid_item_ids={item}, today=TODAY)
     row = clean_db.get_item(item)
     assert (row["title"], row["description"]) == ("Title", "new desc")
     assert row["due_date"] == TODAY + timedelta(days=7)
 
     # explicit null due_date clears date and resets bucket to other
-    db_module.apply_actions(
-        [{"op": "update", "item_id": item, "due_date": None}],
-        alice, valid_item_ids={item}, today=TODAY)
+    db_module.apply_actions_and_record_emails(
+        [{"op": "update", "item_id": item, "due_date": None}], [],
+        alice, Config.IMAP_FOLDER, valid_item_ids={item}, today=TODAY)
     row = clean_db.get_item(item)
     assert row["due_date"] is None and row["due_bucket"] == "other"
     assert row["title"] == "Title"
 
     # explicit description null clears description only
-    db_module.apply_actions(
-        [{"op": "update", "item_id": item, "description": None}],
-        alice, valid_item_ids={item}, today=TODAY)
+    db_module.apply_actions_and_record_emails(
+        [{"op": "update", "item_id": item, "description": None}], [],
+        alice, Config.IMAP_FOLDER, valid_item_ids={item}, today=TODAY)
     assert clean_db.get_item(item)["description"] is None
 
 
@@ -510,9 +510,9 @@ def test_legacy_undated_item_keeps_bucket_on_partial_update(clean_db):
     alice = clean_db.seed_user("alice@example.com")
     legacy = clean_db.add_item_raw(alice, "Legacy", due_bucket="today", due_date=None)
 
-    db_module.apply_actions(
-        [{"op": "update", "item_id": legacy, "title": "Legacy renamed"}],
-        alice, valid_item_ids={legacy}, today=TODAY)
+    db_module.apply_actions_and_record_emails(
+        [{"op": "update", "item_id": legacy, "title": "Legacy renamed"}], [],
+        alice, Config.IMAP_FOLDER, valid_item_ids={legacy}, today=TODAY)
 
     row = clean_db.get_item(legacy)
     assert row["title"] == "Legacy renamed"
@@ -528,7 +528,7 @@ def test_add_due_date_parsing_and_bucket(clean_db, caplog):
         {"op": "add", "title": "Old bucket style", "due_bucket": "today"},
     ]
     with caplog.at_level(logging.WARNING, logger="due_dates"):
-        db_module.apply_actions(actions, alice, valid_item_ids=set(),
+        db_module.apply_actions_and_record_emails(actions, [], alice, Config.IMAP_FOLDER, valid_item_ids=set(),
                                 batch_uids=set(), today=TODAY)
     by_title = {i["title"]: i for i in db_module.get_active_items(alice)}
 
@@ -798,7 +798,7 @@ def test_backlog_larger_than_max_drains_over_runs(clean_db, monkeypatch, fake_im
     # search would now only return UID 5, stranding 2-4 -- post-baseline
     # UID search must not.
     fake_imap.since_min_uid = 5
-    db_module.record_email(alice, "1", "INBOX", "Email 1", "s@x", None)
+    clean_db.record_email(alice, "1", "INBOX", "Email 1", "s@x", None)
 
     worker.run_once()
     assert db_module.get_processed_uids(alice, "INBOX") == {"1", "2", "3"}  # oldest first
@@ -808,20 +808,6 @@ def test_backlog_larger_than_max_drains_over_runs(clean_db, monkeypatch, fake_im
     runs = clean_db.query(
         "SELECT error FROM ai_inbox_runs WHERE user_id = %s ORDER BY id", (alice,))
     assert len(runs) == 3 and all(r["error"] is None for r in runs)
-
-
-def test_get_last_run_info_scoped(clean_db):
-    alice = clean_db.seed_user("alice@example.com")
-    bob = clean_db.seed_user("bob@example.com")
-    clean_db.execute(
-        "INSERT INTO ai_inbox_runs (user_id, started_at, finished_at, emails_processed, error) "
-        "VALUES (%s, '2026-01-01 00:00:00', '2026-01-01 00:01:00', 3, 'alice err')", (alice,))
-    clean_db.execute(
-        "INSERT INTO ai_inbox_runs (user_id, started_at, finished_at, emails_processed, error) "
-        "VALUES (%s, '2026-01-02 00:00:00', '2026-01-02 00:01:00', 5, NULL)", (bob,))
-
-    assert db_module.get_last_run_info(alice)["emails_processed"] == 3
-    assert db_module.get_last_run_info(bob)["emails_processed"] == 5
 
 
 # --------------------------------------------------------------------------
@@ -1019,8 +1005,8 @@ def test_null_owner_inspection_helpers(clean_db):
 def test_claim_null_user_rows_deletes_duplicates(clean_db):
     alice = clean_db.seed_user("alice@example.com")
     bob = clean_db.seed_user("bob@example.com")
-    db_module.record_email(alice, "100", "INBOX", "Alice original", "a@x", None)
-    db_module.record_email(bob, "101", "INBOX", "Bob 101", "b@x", None)
+    clean_db.record_email(alice, "100", "INBOX", "Alice original", "a@x", None)
+    clean_db.record_email(bob, "101", "INBOX", "Bob 101", "b@x", None)
     clean_db.execute(
         "INSERT INTO ai_inbox_emails (user_id, uid, folder, subject, sender) VALUES "
         "(NULL,'100','INBOX','Null duplicate of alice','n@x'),"
@@ -1187,7 +1173,7 @@ def test_auto_backfill_duplicate_null_row_deleted(clean_db, monkeypatch):
         })
     # Alice already processed UID 100 (same mailbox email); the NULL row
     # for it duplicates that on claim and must be deleted, not fail.
-    db_module.record_email(alice, "100", "INBOX", "Alice original", "a@x", None)
+    clean_db.record_email(alice, "100", "INBOX", "Alice original", "a@x", None)
     _insert_null(clean_db, "100", subject="Subject 100", sender="Sender <s@example.com>")
     _insert_null(clean_db, "101", subject="Subject 101", sender="Sender <s@example.com>")
 
@@ -1211,16 +1197,6 @@ def test_finish_run_truncates_long_error(clean_db):
     assert row["finished_at"] is not None
     assert len(row["error"]) == db_module._MAX_RUN_ERROR_CHARS + len(" [truncated]")
     assert row["error"].endswith("[truncated]")
-
-
-def test_init_db_widens_narrow_run_error_column(clean_db):
-    clean_db.execute("ALTER TABLE ai_inbox_runs MODIFY COLUMN error VARCHAR(255)")
-    db_module.init_db()
-    rows = clean_db.query(
-        "SELECT COLUMN_TYPE AS ct FROM information_schema.COLUMNS "
-        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ai_inbox_runs' "
-        "AND COLUMN_NAME = 'error'")
-    assert rows[0]["ct"] == "text"
 
 
 def test_prune_old_rows_runs_and_items(clean_db):

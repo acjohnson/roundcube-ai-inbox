@@ -206,26 +206,6 @@ def _add_index_if_missing(cur, table, index_name, columns):
     return True
 
 
-def _ensure_run_error_text(cur):
-    """Widen ai_inbox_runs.error to TEXT if a legacy install has it narrower.
-
-    Run errors can embed whole IMAP responses, so the column must hold
-    long strings; finish_run also truncates, but a VARCHAR(255) legacy
-    column would reject even a truncated message. Checked before ALTER,
-    like the other migrations.
-    """
-    cur.execute(
-        "SELECT COLUMN_TYPE AS ct FROM information_schema.COLUMNS "
-        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'ai_inbox_runs' "
-        "AND COLUMN_NAME = 'error'",
-        (Config.DB_NAME,),
-    )
-    row = cur.fetchone()
-    if row and str(row["ct"]).lower() != "text":
-        cur.execute("ALTER TABLE ai_inbox_runs MODIFY COLUMN error TEXT")
-        log.info("Migration: widened ai_inbox_runs.error to TEXT (was %s)", row["ct"])
-
-
 def init_db():
     """Create tables if they don't exist; migrate existing ones in place.
 
@@ -290,7 +270,6 @@ def init_db():
         _add_column_if_missing(
             cur, "ai_inbox_items", "source_folder", "VARCHAR(255) DEFAULT 'INBOX' AFTER source_uid"
         )
-        _ensure_run_error_text(cur)
 
         # --- ai_inbox_emails unique key: (uid, folder) -> (user_id, uid, folder) ---
         # Must run after user_id exists. Pre-existing rows all have
@@ -675,29 +654,6 @@ def _insert_email_cur(cur, user_id, folder, email):
     )
 
 
-def record_email(user_id, uid, folder, subject, sender, date):
-    """Record one email as processed (own transaction).
-
-    The worker's normal path records emails inside the same transaction as
-    applying actions (see apply_actions_and_record_emails); this helper is
-    kept for callers/tests that record a single email on its own.
-    """
-    conn = get_connection()
-    cur = conn.cursor()
-    try:
-        _insert_email_cur(
-            cur, user_id, folder,
-            {"uid": uid, "subject": subject, "sender": sender, "date": date},
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cur.close()
-        conn.close()
-
-
 def get_active_items(user_id):
     """This user's active items only -- never another user's.
 
@@ -993,17 +949,6 @@ def apply_actions_and_record_emails(actions, emails, user_id, folder,
         conn.close()
 
 
-def apply_actions(actions, user_id, folder=None, valid_item_ids=None,
-                  batch_uids=None, today=None):
-    """Apply LLM actions for one user (no email recording). See above."""
-    if folder is None:
-        folder = Config.IMAP_FOLDER
-    return apply_actions_and_record_emails(
-        actions, [], user_id, folder,
-        valid_item_ids=valid_item_ids, batch_uids=batch_uids, today=today,
-    )
-
-
 # --------------------------------------------------------------------------
 # Runs
 # --------------------------------------------------------------------------
@@ -1057,19 +1002,3 @@ def finish_run(run_id, emails_processed, counts, error=None, *, user_id):
     finally:
         cur.close()
         conn.close()
-
-
-def get_last_run_info(user_id):
-    conn = get_connection()
-    cur = conn.cursor()
-    try:
-        cur.execute(
-            "SELECT finished_at, emails_processed, error FROM ai_inbox_runs "
-            "WHERE user_id = %s ORDER BY started_at DESC LIMIT 1",
-            (user_id,),
-        )
-        row = cur.fetchone()
-    finally:
-        cur.close()
-        conn.close()
-    return row

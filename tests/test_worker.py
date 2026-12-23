@@ -129,9 +129,6 @@ class FakeDB:
         return [dict(i) for i in self.items
                 if i["user_id"] == user_id]
 
-    def record_email(self, *args, **kwargs):  # must NOT be used by worker now
-        raise AssertionError("worker must not record emails outside the transaction")
-
     def apply_actions_and_record_emails(self, actions, emails, user_id, folder,
                                         valid_item_ids=None, batch_uids=None, today=None):
         self.events.append(("apply_and_record", actions, [e["uid"] for e in emails],
@@ -166,7 +163,6 @@ def harness(monkeypatch):
     monkeypatch.setattr(worker.db, "recalculate_due_buckets", fake_db.recalculate_due_buckets)
     monkeypatch.setattr(worker.db, "get_processed_uids", fake_db.get_processed_uids)
     monkeypatch.setattr(worker.db, "get_active_items", fake_db.get_active_items)
-    monkeypatch.setattr(worker.db, "record_email", fake_db.record_email)
     monkeypatch.setattr(worker.db, "apply_actions_and_record_emails",
                         fake_db.apply_actions_and_record_emails)
 
