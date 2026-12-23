@@ -318,57 +318,92 @@ def _users_table_name():
 def resolve_roundcube_user_id():
     """Resolve this worker's Roundcube ``users.user_id`` by username.
 
-    Matches ``username = ROUNDCUBE_USER`` (default IMAP_USER), optionally
-    narrowed by ``mail_host = ROUNDCUBE_MAIL_HOST`` when that is set.
+    Primary match is exact: ``username = ROUNDCUBE_USER`` (default
+    IMAP_USER), optionally narrowed by ``mail_host = ROUNDCUBE_MAIL_HOST``
+    when set. Roundcube, however, stores ``users.username`` as the login
+    name it resolved at first login -- commonly the full email address
+    even when the mailbox is configured with the bare local part (and
+    vice versa). So when the exact match finds nothing, one inferred
+    form is tried, still optionally narrowed by mail_host:
 
-    Returns the user_id, or ``None`` when there is no match (Roundcube
-    creates the row at first login) or more than one match -- callers must
-    not guess in either case.
+    - configured bare ``acjohnson`` -> rows like ``acjohnson@<domain>``
+    - configured ``acjohnson@some.domain`` -> bare ``acjohnson``
+
+    Returns the user_id when exactly one row matches, or ``None`` when
+    there is no match (Roundcube creates the row at first login) or more
+    than one match -- callers must not guess in either case.
     """
     username = Config.ROUNDCUBE_USER
     mail_host = Config.ROUNDCUBE_MAIL_HOST or ""
     table = _users_table_name()
 
-    conn = get_connection()
-    cur = conn.cursor()
-    try:
+    def fetch(where, params):
+        sql = f"SELECT user_id, username FROM `{table}` WHERE {where}"
+        params = list(params)
         if mail_host:
-            cur.execute(
-                f"SELECT user_id FROM `{table}` WHERE username = %s AND mail_host = %s",
-                (username, mail_host),
-            )
+            sql += " AND mail_host = %s"
+            params.append(mail_host)
+        conn = get_connection()
+        cur = conn.cursor()
+        try:
+            cur.execute(sql, params)
+            return cur.fetchall()
+        finally:
+            cur.close()
+            conn.close()
+
+    rows = fetch("username = %s", [username])
+    inferred = False
+    if not rows:
+        if "@" in username:
+            local_part = username.split("@", 1)[0]
+            rows = fetch("username = %s", [local_part])
+            tried = f"exact {username!r} or bare local-part {local_part!r}"
         else:
-            cur.execute(
-                f"SELECT user_id FROM `{table}` WHERE username = %s",
-                (username,),
-            )
-        rows = cur.fetchall()
-    finally:
-        cur.close()
-        conn.close()
+            # LEFT() instead of LIKE so a % or _ in the username cannot
+            # widen the match; the trailing @ anchors the local part.
+            prefix = username + "@"
+            rows = fetch("LEFT(username, %s) = %s", [len(prefix), prefix])
+            tried = f"exact {username!r} or {prefix + '…'!r}"
+        inferred = bool(rows)
 
     if len(rows) == 1:
+        if inferred:
+            log.info(
+                "Resolved Roundcube user %r to stored username %r "
+                "(user_id=%s)%s",
+                username,
+                rows[0]["username"],
+                rows[0]["user_id"],
+                f" with mail_host {mail_host!r}" if mail_host else "",
+            )
         return int(rows[0]["user_id"])
     if not rows:
         log.error(
-            "No Roundcube user found for username %r%s in %s.%s. "
-            "Roundcube creates this row at first login; the user may not "
-            "have logged in yet. Not processing mail this cycle; will retry.",
-            username,
-            f" with mail_host {mail_host!r}" if mail_host else "",
+            "No Roundcube user found in %s.%s%s (tried %s). Roundcube "
+            "stores users.username as resolved at first login -- often "
+            "the full email address; set ROUNDCUBE_USER to the stored "
+            "username if it differs. The row is created at first login; "
+            "the user may not have logged in yet. Not processing mail "
+            "this cycle; will retry.",
             Config.DB_NAME,
             table,
+            f" with mail_host {mail_host!r}" if mail_host else "",
+            tried,
         )
         return None
+    candidates = ", ".join(sorted({str(r["username"]) for r in rows}))
     log.error(
-        "Ambiguous Roundcube user: %d rows in %s.%s match username %r%s. "
-        "Set ROUNDCUBE_MAIL_HOST (and/or ROUNDCUBE_USER) to identify this "
-        "worker''s mailbox. Not processing mail this cycle; will retry.",
+        "Ambiguous Roundcube user: %d rows in %s.%s match username %r%s "
+        "(candidates: %s). Set ROUNDCUBE_USER to the full stored username "
+        "and/or ROUNDCUBE_MAIL_HOST to identify this worker's mailbox. "
+        "Not processing mail this cycle; will retry.",
         len(rows),
         Config.DB_NAME,
         table,
         username,
         f" with mail_host {mail_host!r}" if mail_host else "",
+        candidates,
     )
     return None
 
