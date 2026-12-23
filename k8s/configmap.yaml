@@ -25,11 +25,14 @@ data:
   ROUNDCUBE_USER: ""
   ROUNDCUBE_MAIL_HOST: ""
   ROUNDCUBE_DB_PREFIX: ""
-  # Set to "true" only for a one-off upgrade backfill of NULL-owner rows
-  # (see README "Upgrading"); normally leave "false".
-  BACKFILL_NULL_USER_ROWS: "false"
-  # IANA timezone defining "today" for due dates, e.g. "America/Chicago".
-  TIMEZONE: "UTC"
+  # Default "auto" claims NULL-owner rows only when provably safe (see
+  # README "Upgrading"). Override with "true" (always claim) or "false"
+  # (never) only if you know what you're doing.
+  BACKFILL_NULL_USER_ROWS: "auto"
+  # No TIMEZONE key on purpose: unset means the timezone comes from each
+  # user's Roundcube preferences (ai_inbox_timezone, then timezone unless
+  # "auto"), else UTC. Add TIMEZONE only to override for this worker,
+  # e.g. TIMEZONE: "America/Chicago".
   LOOKBACK_DAYS: "7"
   POLL_INTERVAL: "900"
   MAX_EMAILS_PER_RUN: "50"

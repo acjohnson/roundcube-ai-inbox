@@ -72,7 +72,8 @@ def clean_db(mariadb_available, monkeypatch):
     monkeypatch.setattr(Config, "ROUNDCUBE_USER", "")
     monkeypatch.setattr(Config, "ROUNDCUBE_MAIL_HOST", "")
     monkeypatch.setattr(Config, "ROUNDCUBE_DB_PREFIX", "")
-    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", False)
+    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", "false")
+    monkeypatch.setattr(Config, "TIMEZONE", "")
 
     conn = _admin_connect(TEST_DB["name"])
     try:
@@ -102,13 +103,13 @@ def clean_db(mariadb_available, monkeypatch):
     def connect():
         return _admin_connect(TEST_DB["name"])
 
-    def seed_user(username, mail_host="localhost"):
+    def seed_user(username, mail_host="localhost", preferences=None):
         c = connect()
         try:
             with c.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO users (username, mail_host) VALUES (%s, %s)",
-                    (username, mail_host),
+                    "INSERT INTO users (username, mail_host, preferences) VALUES (%s, %s, %s)",
+                    (username, mail_host, preferences),
                 )
                 return cur.lastrowid
         finally:
@@ -195,6 +196,8 @@ class FakeIMAPClient:
     uids = []
     messages = {}  # uid -> raw bytes
     search_calls = []
+    fetch_calls = []  # (uids, parts) per fetch() call
+    select_calls = []  # (folder, readonly) per select_folder() call
     since_min_uid = 0  # SINCE searches only return UIDs >= this (fake server dates)
 
     @classmethod
@@ -202,6 +205,8 @@ class FakeIMAPClient:
         cls.uids = list(uids)
         cls.messages = {int(u): make_raw_email(u) for u in cls.uids}
         cls.search_calls = []
+        cls.fetch_calls = []
+        cls.select_calls = []
         cls.since_min_uid = 0
 
     def __init__(self, host, port, ssl=True):
@@ -212,6 +217,7 @@ class FakeIMAPClient:
 
     def select_folder(self, folder, readonly=False):
         self.folder = folder
+        type(self).select_calls.append((folder, readonly))
 
     def search(self, criteria):
         type(self).search_calls.append(criteria)
@@ -220,7 +226,10 @@ class FakeIMAPClient:
         return list(type(self).uids)
 
     def fetch(self, uids, parts):
-        return {uid: {1: type(self).messages[int(uid)]} for uid in uids}
+        type(self).fetch_calls.append((list(uids), list(parts)))
+        # Like a real server: UIDs no longer present are simply absent.
+        return {uid: {1: type(self).messages[int(uid)]}
+                for uid in uids if int(uid) in type(self).messages}
 
     def logout(self):
         pass

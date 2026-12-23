@@ -42,6 +42,14 @@ class FakeDB:
         self.resolve_error = None
         self.apply_error = None
         self.claimed = []
+        # Timezone / auto-backfill state
+        self.preferences = {}
+        self.null_counts = {"ai_inbox_emails": 0, "ai_inbox_items": 0, "ai_inbox_runs": 0}
+        self.users_count = 2
+        self.users_count_calls = 0
+        self.null_folders = {}
+        self.null_folders_calls = 0
+        self.null_emails = []  # dicts: id/uid/subject/sender/folder
 
     # --- user resolution ---
     def resolve_roundcube_user_id(self):
@@ -53,7 +61,34 @@ class FakeDB:
     def claim_null_user_rows(self, user_id):
         self.events.append("claim")
         self.claimed.append(user_id)
-        return {}
+        # Simulate the real claim: NULL emails become this user's
+        # processed emails, and no NULL rows remain.
+        for row in self.null_emails:
+            self.processed.add((user_id, row.get("folder", "INBOX"), str(row["uid"])))
+        self.null_emails = []
+        self.null_folders = {}
+        self.null_counts = {"ai_inbox_emails": 0, "ai_inbox_items": 0, "ai_inbox_runs": 0}
+        return {"ai_inbox_emails": 0, "ai_inbox_items": 0, "ai_inbox_runs": 0,
+                "deleted_duplicate_emails": 0}
+
+    def get_user_preferences(self, user_id):
+        self.events.append(("get_preferences", user_id))
+        return dict(self.preferences)
+
+    def null_user_row_counts(self):
+        self.events.append("null_counts")
+        return dict(self.null_counts)
+
+    def count_roundcube_users(self):
+        self.users_count_calls += 1
+        return self.users_count
+
+    def null_owner_email_folders(self):
+        self.null_folders_calls += 1
+        return dict(self.null_folders)
+
+    def get_null_owner_emails(self, folder):
+        return [dict(r) for r in self.null_emails if r.get("folder", "INBOX") == folder]
 
     # --- runs ---
     def start_run(self, user_id):
@@ -101,10 +136,18 @@ class FakeDB:
 def harness(monkeypatch):
     fake_db = FakeDB()
     state = {"emails": [], "fetch_error": None, "llm_actions": [], "llm_error": None,
-             "llm_calls": [], "fetch_calls": []}
+             "llm_calls": [], "fetch_calls": [], "tz_calls": [],
+             "header_map": {}, "header_error": None, "header_calls": []}
 
     monkeypatch.setattr(worker.db, "resolve_roundcube_user_id", fake_db.resolve_roundcube_user_id)
     monkeypatch.setattr(worker.db, "claim_null_user_rows", fake_db.claim_null_user_rows)
+    monkeypatch.setattr(worker.db, "get_user_preferences", fake_db.get_user_preferences)
+    monkeypatch.setattr(worker.db, "null_user_row_counts", fake_db.null_user_row_counts)
+    monkeypatch.setattr(worker.db, "count_roundcube_users", fake_db.count_roundcube_users)
+    monkeypatch.setattr(worker.db, "null_owner_email_folders", fake_db.null_owner_email_folders)
+    monkeypatch.setattr(worker.db, "get_null_owner_emails", fake_db.get_null_owner_emails)
+    monkeypatch.setattr(worker, "_last_timezone_choice", None)
+    monkeypatch.setattr(worker, "_last_auto_claim_skip_reason", None)
     monkeypatch.setattr(worker.db, "start_run", fake_db.start_run)
     monkeypatch.setattr(worker.db, "finish_run", fake_db.finish_run)
     monkeypatch.setattr(worker.db, "recalculate_due_buckets", fake_db.recalculate_due_buckets)
@@ -123,19 +166,33 @@ def harness(monkeypatch):
         exclude = {str(u) for u in (exclude_uids or set())}
         return [e for e in state["emails"] if str(e["uid"]) not in exclude]
 
-    def fake_llm(current_items, new_emails, today=None):
-        state["llm_calls"].append((current_items, new_emails, today))
+    def fake_llm(current_items, new_emails, today=None, timezone_name=None):
+        state["llm_calls"].append((current_items, new_emails, today, timezone_name))
         fake_db.events.append("llm")
         if state["llm_error"]:
             raise state["llm_error"]
         return state["llm_actions"]
 
+    def fake_fetch_headers(uids, batch_size=100):
+        state["header_calls"].append((list(uids), batch_size))
+        fake_db.events.append("fetch_headers")
+        if state["header_error"]:
+            raise state["header_error"]
+        wanted = {str(u) for u in uids}
+        return {str(k): v for k, v in state["header_map"].items() if str(k) in wanted}
+
+    def fake_today(tz=None):
+        state["tz_calls"].append(tz)
+        return TODAY
+
     monkeypatch.setattr(worker.imap_client, "fetch_new_emails", fake_fetch)
+    monkeypatch.setattr(worker.imap_client, "fetch_email_headers", fake_fetch_headers)
     monkeypatch.setattr(worker.imap_client, "get_lookback_date",
-                        lambda: datetime(2026, 1, 8, tzinfo=timezone.utc))
+                        lambda tz_name=None: datetime(2026, 1, 8, tzinfo=timezone.utc))
     monkeypatch.setattr(worker.llm_client, "call_llm", fake_llm)
-    monkeypatch.setattr(worker, "today_in_timezone", lambda tz=None: TODAY)
-    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", False)
+    monkeypatch.setattr(worker, "today_in_timezone", fake_today)
+    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", "auto")
+    monkeypatch.setattr(Config, "TIMEZONE", "")
 
     return fake_db, state
 
@@ -257,9 +314,10 @@ def test_only_this_users_items_sent_to_llm_and_validated(harness):
 
     worker.run_once()
 
-    ((items_sent, _emails_sent, today_sent),) = state["llm_calls"]
+    ((items_sent, _emails_sent, today_sent, tz_sent),) = state["llm_calls"]
     assert [i["id"] for i in items_sent] == [11]  # not user 99's item 22
     assert today_sent == TODAY
+    assert tz_sent == "UTC"  # no explicit env, no preferences -> UTC
 
     apply_event = [e for e in fake_db.events
                    if isinstance(e, tuple) and e[0] == "apply_and_record"][0]
@@ -269,21 +327,279 @@ def test_only_this_users_items_sent_to_llm_and_validated(harness):
     assert today_arg == TODAY
 
 
-def test_backfill_off_by_default(harness, monkeypatch):
+def test_backfill_off_when_false(harness, monkeypatch):
     fake_db, _state = harness
-    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", False)
+    fake_db.null_counts = {"ai_inbox_emails": 1, "ai_inbox_items": 1, "ai_inbox_runs": 1}
+    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", "false")
     worker.run_once()
     assert fake_db.claimed == []
+    assert fake_db.users_count_calls == 0
 
 
-def test_backfill_on_when_opted_in(harness, monkeypatch):
+def test_backfill_on_when_true(harness, monkeypatch):
     fake_db, _state = harness
-    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", True)
+    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", "true")
     worker.run_once()
     assert fake_db.claimed == [ALICE]
     # Claim happens before recalc so claimed items are in scope this cycle.
     names = _event_names(fake_db)
     assert names.index("claim") < names.index("recalc")
+
+
+def test_backfill_mode_accepts_bool_overrides(harness, monkeypatch):
+    fake_db, _state = harness
+    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", True)
+    assert worker._backfill_mode() == "true"
+    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", False)
+    assert worker._backfill_mode() == "false"
+    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", "auto")
+    assert worker._backfill_mode() == "auto"
+
+
+def _seed_null_emails(fake_db, rows, items=1, runs=1):
+    fake_db.null_emails = rows
+    fake_db.null_folders = {}
+    for row in rows:
+        folder = row.get("folder", "INBOX")
+        fake_db.null_folders[folder] = fake_db.null_folders.get(folder, 0) + 1
+    fake_db.null_counts = {
+        "ai_inbox_emails": len(rows), "ai_inbox_items": items, "ai_inbox_runs": runs}
+
+
+def test_auto_no_null_rows_is_cheap(harness):
+    fake_db, state = harness
+    worker.run_once()
+    assert fake_db.claimed == []
+    assert fake_db.users_count_calls == 0
+    assert fake_db.null_folders_calls == 0
+    assert state["header_calls"] == []
+
+
+def test_auto_single_roundcube_user_claims_without_imap(harness, monkeypatch):
+    fake_db, state = harness
+    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", "auto")
+    fake_db.users_count = 1
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "100", "subject": "Subject 100",
+         "sender": "Sender <s@example.com>", "folder": "INBOX"}])
+    state["emails"] = [make_email(100)]  # claimed email must not reprocess
+
+    worker.run_once()
+
+    assert fake_db.claimed == [ALICE]
+    assert state["header_calls"] == []  # single-user path needs no IMAP check
+    assert state["llm_calls"] == []     # claimed UID excluded via processed
+    names = _event_names(fake_db)
+    assert names.index("claim") < names.index("get_processed")
+
+
+def test_auto_matching_mailbox_claims(harness, monkeypatch):
+    fake_db, state = harness
+    fake_db.users_count = 2
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "100", "subject": "Subject 100",
+         "sender": "Sender <s@example.com>", "folder": "INBOX"},
+        {"id": 2, "uid": "999", "subject": "Gone", "sender": "Gone <g@x>",
+         "folder": "INBOX"},  # deleted from mailbox: neither match nor mismatch
+        {"id": 3, "uid": "101", "subject": "", "sender": None,
+         "folder": "INBOX"},  # both empty: neither, not fetched
+    ])
+    state["header_map"] = {"100": {"subject": "Subject 100",
+                                   "sender": "Sender <s@example.com>"}}
+    state["emails"] = [make_email(100), make_email(102)]
+
+    worker.run_once()
+
+    assert fake_db.claimed == [ALICE]
+    # Only comparable rows are fetched (the both-empty row is not).
+    assert state["header_calls"] == [(["100", "999"], 100)]
+    # Claimed 100 is not processed again; only new 102 reaches the LLM.
+    assert [e["uid"] for (_i, emails, _t, _tz) in state["llm_calls"] for e in emails] == ["102"]
+    names = _event_names(fake_db)
+    assert names.index("claim") < names.index("get_processed")
+
+
+def test_auto_another_users_mailbox_claims_nothing(harness, caplog):
+    fake_db, state = harness
+    fake_db.users_count = 2
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "100", "subject": "Alice only",
+         "sender": "Alice <a@x>", "folder": "INBOX"}])
+    state["header_map"] = {"100": {"subject": "Bob mail",
+                                   "sender": "Bob <b@x>"}}
+
+    with caplog.at_level("WARNING", logger="ai-inbox"):
+        worker.run_once()
+
+    assert fake_db.claimed == []
+    assert "do not match the stored NULL-owner emails" in caplog.text
+    assert "BACKFILL_NULL_USER_ROWS=true" in caplog.text  # how to override
+
+
+def test_auto_mixed_match_and_mismatch_claims_nothing(harness):
+    fake_db, state = harness
+    fake_db.users_count = 2
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "100", "subject": "Subject 100",
+         "sender": "Sender <s@example.com>", "folder": "INBOX"},
+        {"id": 2, "uid": "101", "subject": "Stored 101",
+         "sender": "Stored <s@x>", "folder": "INBOX"},
+    ])
+    state["header_map"] = {
+        "100": {"subject": "Subject 100", "sender": "Sender <s@example.com>"},
+        "101": {"subject": "Different", "sender": "Other <o@x>"},
+    }
+    worker.run_once()
+    assert fake_db.claimed == []
+
+
+def test_auto_deleted_only_claims_nothing(harness):
+    fake_db, state = harness
+    fake_db.users_count = 2
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "999", "subject": "Gone", "sender": "Gone <g@x>",
+         "folder": "INBOX"}])
+    state["header_map"] = {}  # UID no longer in the mailbox
+    worker.run_once()
+    assert fake_db.claimed == []
+
+
+def test_auto_other_folder_blocks_claim_without_imap(harness):
+    fake_db, state = harness
+    fake_db.users_count = 2
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "100", "subject": "Subject 100",
+         "sender": "Sender <s@example.com>", "folder": "INBOX"}])
+    fake_db.null_folders["Archive"] = 2
+    fake_db.null_counts["ai_inbox_emails"] = 3
+    state["header_map"] = {"100": {"subject": "Subject 100",
+                                   "sender": "Sender <s@example.com>"}}
+    worker.run_once()
+    assert fake_db.claimed == []
+    assert state["header_calls"] == []
+
+
+def test_auto_imap_failure_fails_run_without_processing(harness):
+    fake_db, state = harness
+    fake_db.users_count = 2
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "100", "subject": "Subject 100",
+         "sender": "Sender <s@example.com>", "folder": "INBOX"}])
+    state["header_error"] = RuntimeError("IMAP down")
+    state["emails"] = [make_email(100)]
+
+    worker.run_once()
+
+    assert fake_db.claimed == []
+    assert state["fetch_calls"] == []  # never got to processing mail
+    assert state["llm_calls"] == []
+    run = list(fake_db.runs.values())[0]
+    assert "IMAP down" in run["error"]
+
+
+def test_auto_running_twice_claims_once_then_cheap(harness):
+    fake_db, state = harness
+    fake_db.users_count = 2
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "100", "subject": "Subject 100",
+         "sender": "Sender <s@example.com>", "folder": "INBOX"}])
+    state["header_map"] = {"100": {"subject": "Subject 100",
+                                   "sender": "Sender <s@example.com>"}}
+    state["emails"] = [make_email(100)]
+
+    worker.run_once()
+    assert fake_db.claimed == [ALICE]
+    assert len(state["header_calls"]) == 1
+
+    worker.run_once()  # no NULL rows remain: no claim, no IMAP header fetch
+    assert fake_db.claimed == [ALICE]
+    assert len(state["header_calls"]) == 1
+
+
+def test_auto_skip_is_logged_once_across_runs(harness, caplog):
+    fake_db, state = harness
+    fake_db.users_count = 2
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "100", "subject": "Alice only",
+         "sender": "Alice <a@x>", "folder": "INBOX"}])
+    state["header_map"] = {"100": {"subject": "Bob mail", "sender": "Bob <b@x>"}}
+    with caplog.at_level("WARNING", logger="ai-inbox"):
+        worker.run_once()
+        worker.run_once()
+    assert caplog.text.count("Automatic backfill will not claim") == 1
+    assert fake_db.claimed == []
+
+
+# --- Timezone selection -----------------------------------------------------
+
+def test_timezone_explicit_env_wins(harness, monkeypatch, caplog):
+    fake_db, _state = harness
+    fake_db.preferences = {"ai_inbox_timezone": "Europe/Paris"}
+    monkeypatch.setattr(Config, "TIMEZONE", "America/Chicago")
+    with caplog.at_level("INFO", logger="ai-inbox"):
+        assert worker._resolve_timezone(ALICE) == "America/Chicago"
+    assert "TIMEZONE env var" in caplog.text
+
+
+def test_timezone_ai_inbox_preference_used(harness, monkeypatch):
+    fake_db, _state = harness
+    fake_db.preferences = {"ai_inbox_timezone": "Europe/Paris", "timezone": "auto"}
+    monkeypatch.setattr(Config, "TIMEZONE", "")
+    assert worker._resolve_timezone(ALICE) == "Europe/Paris"
+
+
+def test_timezone_invalid_ai_inbox_falls_through_to_timezone_pref(harness, monkeypatch):
+    fake_db, _state = harness
+    fake_db.preferences = {"ai_inbox_timezone": "Not/AZone", "timezone": "Asia/Tokyo"}
+    monkeypatch.setattr(Config, "TIMEZONE", "")
+    assert worker._resolve_timezone(ALICE) == "Asia/Tokyo"
+
+
+def test_timezone_auto_and_missing_fall_back_to_utc(harness, monkeypatch):
+    fake_db, _state = harness
+    fake_db.preferences = {"timezone": "auto"}
+    monkeypatch.setattr(Config, "TIMEZONE", "")
+    assert worker._resolve_timezone(ALICE) == "UTC"
+    fake_db.preferences = {}
+    # Reset the change-log latch, then resolving again still yields UTC.
+    worker._last_timezone_choice = None
+    assert worker._resolve_timezone(ALICE) == "UTC"
+
+
+def test_timezone_invalid_explicit_is_an_error(harness, monkeypatch):
+    fake_db, _state = harness
+    fake_db.preferences = {"ai_inbox_timezone": "Europe/Paris"}
+    monkeypatch.setattr(Config, "TIMEZONE", "Not/AZone")
+    with pytest.raises(ValueError, match="Unknown TIMEZONE"):
+        worker._resolve_timezone(ALICE)
+
+
+def test_timezone_logged_only_when_it_changes(harness, monkeypatch, caplog):
+    fake_db, _state = harness
+    monkeypatch.setattr(Config, "TIMEZONE", "")
+    fake_db.preferences = {"ai_inbox_timezone": "Europe/Paris"}
+    with caplog.at_level("INFO", logger="ai-inbox"):
+        assert worker._resolve_timezone(ALICE) == "Europe/Paris"
+        caplog.clear()
+        assert worker._resolve_timezone(ALICE) == "Europe/Paris"
+        assert "Using timezone" not in caplog.text
+        fake_db.preferences = {"ai_inbox_timezone": "Asia/Tokyo"}
+        assert worker._resolve_timezone(ALICE) == "Asia/Tokyo"
+        assert "Asia/Tokyo" in caplog.text
+
+
+def test_run_once_uses_chosen_timezone_everywhere(harness, monkeypatch):
+    fake_db, state = harness
+    fake_db.preferences = {"ai_inbox_timezone": "Europe/Paris"}
+    monkeypatch.setattr(Config, "TIMEZONE", "")
+    state["emails"] = [make_email(100)]
+    state["llm_actions"] = []
+
+    worker.run_once()
+
+    assert state["tz_calls"] == ["Europe/Paris"]
+    ((_items, _emails, _today, tz_sent),) = state["llm_calls"]
+    assert tz_sent == "Europe/Paris"
 
 
 def test_init_db_with_retry_recovers_from_transient_failure(monkeypatch):

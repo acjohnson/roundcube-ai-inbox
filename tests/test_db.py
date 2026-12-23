@@ -13,6 +13,7 @@ import db as db_module
 import llm_client
 import worker
 from config import Config
+from due_dates import today_in_timezone as _real_today_in_timezone
 
 TODAY = date(2026, 1, 15)
 TOMORROW = TODAY + timedelta(days=1)
@@ -525,20 +526,24 @@ def test_claim_null_user_rows_assigns_all_tables(clean_db):
         {"user_id": alice}, {"user_id": bob}]
     # Idempotent: nothing left to claim.
     assert db_module.claim_null_user_rows(alice) == {
-        "ai_inbox_emails": 0, "ai_inbox_items": 0, "ai_inbox_runs": 0}
+        "ai_inbox_emails": 0, "ai_inbox_items": 0, "ai_inbox_runs": 0,
+        "deleted_duplicate_emails": 0}
 
 
 # --------------------------------------------------------------------------
 # Worker integration against real DB (IMAP/LLM faked at the seams)
 # --------------------------------------------------------------------------
 
-def _patch_worker_common(clean_db, monkeypatch, fetch_impl):
+def _patch_worker_common(clean_db, monkeypatch, fetch_impl, backfill="false"):
     alice = clean_db.seed_user("alice@example.com")
     monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice@example.com")
-    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", False)
+    monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", backfill)
+    monkeypatch.setattr(Config, "TIMEZONE", "")
+    monkeypatch.setattr(worker, "_last_timezone_choice", None)
+    monkeypatch.setattr(worker, "_last_auto_claim_skip_reason", None)
     monkeypatch.setattr(worker, "today_in_timezone", lambda tz=None: TODAY)
     monkeypatch.setattr(worker.imap_client, "get_lookback_date",
-                        lambda: datetime(2026, 1, 8, tzinfo=timezone.utc))
+                        lambda tz_name=None: datetime(2026, 1, 8, tzinfo=timezone.utc))
     monkeypatch.setattr(worker.imap_client, "fetch_new_emails", fetch_impl)
     return alice
 
@@ -550,7 +555,7 @@ def test_worker_retries_emails_after_llm_outage(clean_db, monkeypatch):
         exclude = {str(u) for u in (exclude_uids or set())}
         return [] if "100" in exclude else [_email(100)]
 
-    def fake_llm(items, emails, today=None):
+    def fake_llm(items, emails, today=None, timezone_name=None):
         if state["fail"]:
             raise RuntimeError("LLM outage")
         return [{"op": "add", "title": "Task", "due_date": TOMORROW.isoformat(),
@@ -800,3 +805,257 @@ def test_new_connection_gives_up_after_max_attempts(monkeypatch):
             db_module.get_connection()
     finally:
         db_module._reset_connection_pool()
+
+
+# --------------------------------------------------------------------------
+# Roundcube preferences / timezone from DB, auto-backfill helpers
+# --------------------------------------------------------------------------
+
+def test_user_preferences_and_timezone_from_roundcube_row(clean_db, monkeypatch):
+    import phpserialize
+
+    prefs = phpserialize.dumps(
+        {"ai_inbox_timezone": "Europe/Paris", "timezone": "auto"}).decode("utf-8")
+    alice = clean_db.seed_user("alice@example.com", preferences=prefs)
+    bob = clean_db.seed_user("bob@example.com", preferences="corrupt{not php")
+    carol = clean_db.seed_user("carol@example.com", preferences=None)
+    # A second user whose ai_inbox_timezone is unknown falls back to timezone pref.
+    dave = clean_db.seed_user("dave@example.com", preferences=phpserialize.dumps(
+        {"ai_inbox_timezone": "Not/AZone", "timezone": "Asia/Tokyo"}).decode("utf-8"))
+
+    assert db_module.get_user_preferences(alice) == {
+        "ai_inbox_timezone": "Europe/Paris", "timezone": "auto"}
+    assert db_module.get_user_preferences(bob) == {}
+    assert db_module.get_user_preferences(carol) == {}
+
+    monkeypatch.setattr(Config, "TIMEZONE", "")
+    monkeypatch.setattr(worker, "_last_timezone_choice", None)
+    assert worker._resolve_timezone(alice) == "Europe/Paris"
+    assert worker._resolve_timezone(dave) == "Asia/Tokyo"
+    assert worker._resolve_timezone(bob) == "UTC"  # corrupt prefs never fail
+
+    monkeypatch.setattr(Config, "TIMEZONE", "America/Chicago")
+    assert worker._resolve_timezone(alice) == "America/Chicago"  # explicit wins
+    monkeypatch.setattr(Config, "TIMEZONE", "Not/AZone")
+    with pytest.raises(ValueError, match="Unknown TIMEZONE"):
+        worker._resolve_timezone(alice)
+
+
+def test_worker_uses_preference_timezone_for_buckets(clean_db, monkeypatch):
+    import phpserialize
+
+    alice = _patch_worker_common(clean_db, monkeypatch, lambda since, exclude_uids=None: [])
+    clean_db.execute(
+        "UPDATE users SET preferences = %s WHERE user_id = %s",
+        (phpserialize.dumps({"ai_inbox_timezone": "America/Chicago"}).decode("utf-8"), alice))
+    # 2026-01-15T02:00Z is Jan 14 in Chicago but Jan 15 in UTC.
+    monkeypatch.setattr(
+        worker, "today_in_timezone",
+        lambda tz=None: _real_today_in_timezone(
+            tz, now=datetime(2026, 1, 15, 2, 0, tzinfo=timezone.utc)))
+    due_chicago_today = clean_db.add_item_raw(
+        alice, "due Jan 14", due_bucket="other", due_date=date(2026, 1, 14))
+    due_chicago_tomorrow = clean_db.add_item_raw(
+        alice, "due Jan 15", due_bucket="other", due_date=date(2026, 1, 15))
+
+    worker.run_once()
+
+    assert clean_db.get_item(due_chicago_today)["due_bucket"] == "today"
+    assert clean_db.get_item(due_chicago_tomorrow)["due_bucket"] == "tomorrow"
+
+
+def test_null_owner_inspection_helpers(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    clean_db.seed_user("bob@example.com")
+    clean_db.execute(
+        "INSERT INTO ai_inbox_emails (user_id, uid, folder, subject, sender) "
+        "VALUES (NULL,'100','INBOX','S','A'), (NULL,'200','Archive','S2','B')")
+    clean_db.execute("INSERT INTO ai_inbox_items (user_id, title) VALUES (NULL,'legacy')")
+    clean_db.execute("INSERT INTO ai_inbox_runs (user_id) VALUES (NULL)")
+
+    assert db_module.count_roundcube_users() == 2
+    assert db_module.null_user_row_counts() == {
+        "ai_inbox_emails": 2, "ai_inbox_items": 1, "ai_inbox_runs": 1}
+    assert db_module.null_owner_email_folders() == {"Archive": 1, "INBOX": 1}
+    rows = db_module.get_null_owner_emails("INBOX")
+    assert [(r["uid"], r["subject"], r["sender"]) for r in rows] == [("100", "S", "A")]
+    assert db_module.get_null_owner_emails("Nope") == []
+    assert alice  # silence linters; alice is the implicit owner in other tests
+
+
+def test_claim_null_user_rows_deletes_duplicates(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+    db_module.record_email(alice, "100", "INBOX", "Alice original", "a@x", None)
+    db_module.record_email(bob, "101", "INBOX", "Bob 101", "b@x", None)
+    clean_db.execute(
+        "INSERT INTO ai_inbox_emails (user_id, uid, folder, subject, sender) VALUES "
+        "(NULL,'100','INBOX','Null duplicate of alice','n@x'),"
+        "(NULL,'101','INBOX','Null 101 first','n@x'),"
+        "(NULL,'101','INBOX','Null 101 second','n@x')")
+
+    counts = db_module.claim_null_user_rows(alice)
+
+    assert counts["ai_inbox_emails"] == 1  # only the kept 101 row
+    assert counts["deleted_duplicate_emails"] == 2  # null-100 + second null-101
+    rows = clean_db.query(
+        "SELECT user_id, uid, subject FROM ai_inbox_emails ORDER BY user_id, uid, subject")
+    assert [(r["user_id"], r["uid"], r["subject"]) for r in rows] == [
+        (alice, "100", "Alice original"),
+        (alice, "101", "Null 101 first"),
+        (bob, "101", "Bob 101"),
+    ]
+    assert db_module.null_user_row_counts()["ai_inbox_emails"] == 0
+
+
+def _setup_auto_worker(clean_db, monkeypatch, *, second_user=True, header_map=None,
+                       header_error=None, fetch_impl=None):
+    fetch_impl = fetch_impl or (lambda since, exclude_uids=None: [])
+    alice = _patch_worker_common(clean_db, monkeypatch, fetch_impl, backfill="auto")
+    if second_user:
+        clean_db.seed_user("bob@example.com")
+    header_calls = []
+
+    def fake_headers(uids, batch_size=100):
+        header_calls.append(list(uids))
+        if header_error:
+            raise header_error
+        wanted = {str(u) for u in uids}
+        return {k: v for k, v in (header_map or {}).items() if k in wanted}
+
+    monkeypatch.setattr(worker.imap_client, "fetch_email_headers", fake_headers)
+    return alice, header_calls
+
+
+def _insert_null(clean_db, uid, folder="INBOX", subject="Subject", sender="Sender <s@x>"):
+    clean_db.execute(
+        "INSERT INTO ai_inbox_emails (user_id, uid, folder, subject, sender) "
+        "VALUES (NULL,%s,%s,%s,%s)", (uid, folder, subject, sender))
+
+
+def _null_count(clean_db, table="ai_inbox_emails"):
+    rows = clean_db.query(f"SELECT COUNT(*) AS c FROM {table} WHERE user_id IS NULL")
+    return rows[0]["c"]
+
+
+def test_auto_backfill_single_user_real_db(clean_db, monkeypatch):
+    def fetch_impl(since, exclude_uids=None):
+        return [] if "100" in (exclude_uids or set()) else [_email(100)]
+
+    alice, header_calls = _setup_auto_worker(
+        clean_db, monkeypatch, second_user=False, fetch_impl=fetch_impl)
+    _insert_null(clean_db, "100", subject="Subject", sender="s@example.com")
+    clean_db.execute("INSERT INTO ai_inbox_items (user_id, title) VALUES (NULL,'legacy')")
+    clean_db.execute("INSERT INTO ai_inbox_runs (user_id) VALUES (NULL)")
+
+    worker.run_once()
+
+    assert header_calls == []  # single Roundcube user: no IMAP check needed
+    assert _null_count(clean_db, "ai_inbox_emails") == 0
+    assert _null_count(clean_db, "ai_inbox_items") == 0
+    assert clean_db.query(
+        "SELECT user_id FROM ai_inbox_emails WHERE uid='100'")[0]["user_id"] == alice
+    # Claimed before processed was read: email 100 not processed again.
+    assert db_module.get_active_items(alice) == []
+
+
+def test_auto_backfill_matching_mailbox_real_db_and_twice(clean_db, monkeypatch):
+    alice, header_calls = _setup_auto_worker(
+        clean_db, monkeypatch,
+        header_map={"100": {"subject": "Subject 100", "sender": "Sender <s@example.com>"}})
+    _insert_null(clean_db, "100", subject="Subject 100", sender="Sender <s@example.com>")
+    _insert_null(clean_db, "999", subject="Gone", sender="Gone <g@x>")  # deleted: neither
+    _insert_null(clean_db, "101", subject="", sender=None)               # both empty: neither
+    clean_db.execute("INSERT INTO ai_inbox_items (user_id, title) VALUES (NULL,'legacy')")
+
+    worker.run_once()
+    assert _null_count(clean_db) == 0
+    assert _null_count(clean_db, "ai_inbox_items") == 0
+    assert clean_db.query(
+        "SELECT user_id FROM ai_inbox_emails WHERE uid='100'")[0]["user_id"] == alice
+    assert header_calls == [["100", "999"]]  # both-empty row not fetched
+
+    worker.run_once()  # second run: no NULL rows => no IMAP header fetch
+    assert header_calls == [["100", "999"]]
+
+
+def test_auto_backfill_mismatch_and_mixed_claim_nothing(clean_db, monkeypatch):
+    alice, _calls = _setup_auto_worker(
+        clean_db, monkeypatch,
+        header_map={
+            "100": {"subject": "Other subject", "sender": "Sender <s@example.com>"},
+            "101": {"subject": "Subject 101", "sender": "Sender <s@example.com>"},
+        })
+    _insert_null(clean_db, "100", subject="Subject 100", sender="Sender <s@example.com>")
+    _insert_null(clean_db, "101", subject="Subject 101", sender="Sender <s@example.com>")
+
+    worker.run_once()  # one match + one mismatch => claim nothing
+
+    assert _null_count(clean_db) == 2
+    assert clean_db.query(
+        "SELECT COUNT(*) AS c FROM ai_inbox_emails WHERE user_id=%s", (alice,))[0]["c"] == 0
+
+
+def test_auto_backfill_other_folder_blocks_claim(clean_db, monkeypatch):
+    alice, header_calls = _setup_auto_worker(
+        clean_db, monkeypatch,
+        header_map={"100": {"subject": "Subject 100", "sender": "Sender <s@example.com>"}})
+    _insert_null(clean_db, "100", subject="Subject 100", sender="Sender <s@example.com>")
+    _insert_null(clean_db, "200", folder="Archive", subject="Old", sender="Old <o@x>")
+
+    worker.run_once()
+
+    assert _null_count(clean_db) == 2
+    assert header_calls == []  # folder check first: no IMAP fetch at all
+    assert alice
+
+
+def test_auto_backfill_deleted_only_claims_nothing(clean_db, monkeypatch):
+    alice, _calls = _setup_auto_worker(clean_db, monkeypatch, header_map={})
+    _insert_null(clean_db, "999", subject="Gone", sender="Gone <g@x>")
+    worker.run_once()
+    assert _null_count(clean_db) == 1
+    assert alice
+
+
+def test_auto_backfill_imap_failure_fails_run(clean_db, monkeypatch):
+    fetch_calls = []
+
+    def fetch_impl(since, exclude_uids=None):
+        fetch_calls.append(since)
+        return []
+
+    alice, _calls = _setup_auto_worker(
+        clean_db, monkeypatch, header_error=RuntimeError("IMAP down"),
+        fetch_impl=fetch_impl)
+    _insert_null(clean_db, "100", subject="Subject 100", sender="Sender <s@example.com>")
+
+    worker.run_once()
+
+    assert _null_count(clean_db) == 1
+    assert fetch_calls == []  # mail not processed without the claim
+    runs = clean_db.query(
+        "SELECT error FROM ai_inbox_runs WHERE user_id=%s ORDER BY id DESC LIMIT 1", (alice,))
+    assert "IMAP down" in runs[0]["error"]
+
+
+def test_auto_backfill_duplicate_null_row_deleted(clean_db, monkeypatch):
+    alice, _calls = _setup_auto_worker(
+        clean_db, monkeypatch,
+        header_map={
+            "100": {"subject": "Subject 100", "sender": "Sender <s@example.com>"},
+            "101": {"subject": "Subject 101", "sender": "Sender <s@example.com>"},
+        })
+    # Alice already processed UID 100 (same mailbox email); the NULL row
+    # for it duplicates that on claim and must be deleted, not fail.
+    db_module.record_email(alice, "100", "INBOX", "Alice original", "a@x", None)
+    _insert_null(clean_db, "100", subject="Subject 100", sender="Sender <s@example.com>")
+    _insert_null(clean_db, "101", subject="Subject 101", sender="Sender <s@example.com>")
+
+    worker.run_once()
+
+    assert _null_count(clean_db) == 0
+    rows = clean_db.query(
+        "SELECT uid, subject FROM ai_inbox_emails WHERE user_id=%s ORDER BY uid", (alice,))
+    assert [(r["uid"], r["subject"]) for r in rows] == [
+        ("100", "Alice original"), ("101", "Subject 101")]

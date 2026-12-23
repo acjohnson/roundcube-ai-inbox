@@ -120,3 +120,42 @@ def test_call_llm_no_relevant_emails_is_empty_success(monkeypatch):
     monkeypatch.setattr(llm_client, "_chat", lambda s, u: "[]")
     email = {"uid": "100", "sender": "", "subject": "Promo", "date": None, "body": "x"}
     assert llm_client.call_llm([], [email]) == []
+
+
+def test_build_reconcile_prompt_uses_chosen_timezone_not_env(monkeypatch):
+    # The chosen timezone may come from Roundcube preferences; the prompt
+    # must print it, not the (possibly unset/different) TIMEZONE env var.
+    monkeypatch.setattr("config.Config.TIMEZONE", "America/Chicago")
+    prompt = llm_client._build_reconcile_prompt(
+        [], [], today=date(2026, 1, 15), timezone_name="Europe/Paris")
+    assert "timezone Europe/Paris" in prompt
+    assert "timezone America/Chicago" not in prompt
+
+
+def test_build_reconcile_prompt_today_computed_in_chosen_timezone(monkeypatch):
+    seen = {}
+
+    def fake_today(tz=None):
+        seen["tz"] = tz
+        return date(2026, 1, 15)
+
+    monkeypatch.setattr(llm_client, "today_in_timezone", fake_today)
+    prompt = llm_client._build_reconcile_prompt([], [], timezone_name="Asia/Tokyo")
+    assert seen["tz"] == "Asia/Tokyo"
+    assert "2026-01-15" in prompt
+    assert "timezone Asia/Tokyo" in prompt
+
+
+def test_call_llm_passes_timezone_to_reconcile(monkeypatch):
+    email = {"uid": "100", "sender": "", "subject": "Party", "date": None, "body": "x"}
+    seen = {}
+    monkeypatch.setattr(llm_client, "_triage", lambda emails: emails)
+
+    def fake_reconcile(items, emails, today=None, timezone_name=None):
+        seen.update(today=today, timezone_name=timezone_name)
+        return []
+
+    monkeypatch.setattr(llm_client, "_reconcile", fake_reconcile)
+    assert llm_client.call_llm([], [email], today=date(2026, 1, 15),
+                               timezone_name="Pacific/Auckland") == []
+    assert seen == {"today": date(2026, 1, 15), "timezone_name": "Pacific/Auckland"}

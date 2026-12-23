@@ -7,7 +7,7 @@ import db
 import imap_client
 import llm_client
 from config import Config
-from due_dates import today_in_timezone
+from due_dates import choose_timezone, today_in_timezone
 
 logging.basicConfig(
     level=logging.INFO,
@@ -17,6 +17,8 @@ logging.basicConfig(
 log = logging.getLogger("ai-inbox")
 
 _shutdown = False
+_last_timezone_choice = None  # (tz_name, source) last logged
+_last_auto_claim_skip_reason = None  # last auto-backfill skip reason logged
 
 
 def _handle_signal(signum, frame):
@@ -56,6 +58,182 @@ signal.signal(signal.SIGTERM, _handle_signal)
 signal.signal(signal.SIGINT, _handle_signal)
 
 
+def _resolve_timezone(user_id):
+    """Choose this cycle's timezone for the resolved user.
+
+    Order: explicit TIMEZONE env var (invalid values raise — an operator
+    error), else the user's Roundcube preferences (ai_inbox_timezone,
+    then timezone unless "auto"), else UTC. Logs name+source only when
+    the choice changes.
+    """
+    global _last_timezone_choice
+    explicit = (Config.TIMEZONE or "").strip() if isinstance(
+        Config.TIMEZONE, str) else Config.TIMEZONE
+    preferences = {} if explicit else db.get_user_preferences(user_id)
+    tz_name, source = choose_timezone(explicit or None, preferences)
+    choice = (tz_name, source)
+    if choice != _last_timezone_choice:
+        log.info("Using timezone %s (source: %s)", tz_name, source)
+        _last_timezone_choice = choice
+    return tz_name
+
+
+def _backfill_mode():
+    """Normalised BACKFILL_NULL_USER_ROWS: "auto" | "true" | "false".
+
+    Accepts the config string (default "auto") and, for backwards
+    compatibility with programmatic callers/tests, plain booleans.
+    """
+    raw = getattr(Config, "BACKFILL_NULL_USER_ROWS", "auto")
+    if raw is True:
+        return "true"
+    if raw is False or raw is None:
+        return "false" if raw is False else "auto"
+    if isinstance(raw, str):
+        mode = raw.strip().lower()
+        if mode in ("", "auto"):
+            return "auto"
+        if mode in ("true", "1", "yes", "on"):
+            return "true"
+        if mode in ("false", "0", "no", "off"):
+            return "false"
+    raise ValueError(
+        f"Invalid BACKFILL_NULL_USER_ROWS {raw!r}: expected 'auto', 'true' or 'false'"
+    )
+
+
+def _header_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _log_auto_claim_skip(reason, detail, user_id):
+    """Log an auto-backfill skip once per distinct reason (per process)."""
+    global _last_auto_claim_skip_reason
+    if reason == _last_auto_claim_skip_reason:
+        return
+    _last_auto_claim_skip_reason = reason
+    log.warning(
+        "Automatic backfill will not claim NULL-owner rows for user_id=%s: %s. "
+        "They remain unowned (invisible in the plugin's per-user mode). "
+        "To claim them for this user anyway set BACKFILL_NULL_USER_ROWS=true; "
+        "to disable automatic backfill set BACKFILL_NULL_USER_ROWS=false.",
+        user_id, detail,
+    )
+
+
+def _maybe_claim_null_user_rows(user_id):
+    """Handle BACKFILL_NULL_USER_ROWS for this cycle, before processed
+    UIDs are read. See README \"Upgrading\".
+
+    - "false": never claim.
+    - "true": claim unconditionally.
+    - "auto" (default): claim only if Roundcube has exactly one user, or
+      the NULL-owner ai_inbox_emails for IMAP_FOLDER provably belong to
+      this mailbox (at least one subject/sender match, no mismatches;
+      deleted UIDs and rows with both subject and sender empty count as
+      neither; NULL rows in any other folder block claiming). If the
+      IMAP header check itself fails, raise so the run fails and retries
+      rather than processing mail without the claim.
+    With no NULL-owner rows this is a single indexed count query.
+    """
+    global _last_auto_claim_skip_reason
+    mode = _backfill_mode()
+    if mode == "false":
+        return
+    if mode == "true":
+        db.claim_null_user_rows(user_id)
+        _last_auto_claim_skip_reason = None
+        return
+
+    counts = db.null_user_row_counts()
+    if not any(counts.values()):
+        _last_auto_claim_skip_reason = None
+        return
+
+    if db.count_roundcube_users() == 1:
+        db.claim_null_user_rows(user_id)
+        _last_auto_claim_skip_reason = None
+        log.info("Automatic backfill: claimed NULL-owner rows for user_id=%s "
+                 "(Roundcube has exactly one user)", user_id)
+        return
+
+    folders = db.null_owner_email_folders()
+    other_folders = sorted(f for f in folders if f != Config.IMAP_FOLDER)
+    if other_folders:
+        _log_auto_claim_skip(
+            "other-folder",
+            f"NULL-owner ai_inbox_emails also exist for folder(s) "
+            f"{', '.join(other_folders)}, not only {Config.IMAP_FOLDER!r}",
+            user_id,
+        )
+        return
+
+    rows = db.get_null_owner_emails(Config.IMAP_FOLDER)
+    comparable = [
+        row for row in rows
+        if _header_text(row.get("subject")) or _header_text(row.get("sender"))
+    ]
+    if not comparable:
+        _log_auto_claim_skip(
+            "no-comparable",
+            f"no NULL-owner emails in {Config.IMAP_FOLDER!r} have a subject "
+            f"or sender to compare with this mailbox",
+            user_id,
+        )
+        return
+
+    # Headers only, batched, readonly: does not mark mail as read. Any
+    # IMAP failure propagates and fails the run (retry next cycle).
+    headers = imap_client.fetch_email_headers(
+        [row["uid"] for row in comparable])
+    rows_by_uid = {}
+    for row in comparable:
+        rows_by_uid.setdefault(str(row["uid"]), []).append(row)
+
+    matches = 0
+    mismatches = 0
+    for uid, stored_rows in rows_by_uid.items():
+        header = headers.get(uid)
+        if header is None:
+            continue  # deleted from the mailbox: counts as neither
+        for stored in stored_rows:
+            if (_header_text(stored.get("subject")) == _header_text(header.get("subject"))
+                    and _header_text(stored.get("sender")) == _header_text(header.get("sender"))):
+                matches += 1
+            else:
+                mismatches += 1
+                log.debug("Auto-backfill mailbox check: UID %s headers do not "
+                          "match the stored NULL-owner row", uid)
+
+    if matches and not mismatches:
+        db.claim_null_user_rows(user_id)
+        _last_auto_claim_skip_reason = None
+        log.info("Automatic backfill: claimed NULL-owner rows for user_id=%s "
+                 "(%d stored email header(s) match this mailbox, 0 mismatches)",
+                 user_id, matches)
+        return
+
+    if mismatches:
+        _log_auto_claim_skip(
+            "mismatch",
+            f"this mailbox's email headers do not match the stored NULL-owner "
+            f"emails ({matches} match(es), {mismatches} mismatch(es) on "
+            f"subject/sender in {Config.IMAP_FOLDER!r})",
+            user_id,
+        )
+    else:
+        _log_auto_claim_skip(
+            "no-match",
+            f"no stored NULL-owner email in {Config.IMAP_FOLDER!r} matches this "
+            f"mailbox (all compared UIDs are gone from the mailbox)",
+            user_id,
+        )
+
+
 def run_once():
     """Execute one processing cycle for this worker's mailbox/user."""
     # Resolve ownership first. If the Roundcube user does not exist yet
@@ -84,23 +262,28 @@ def run_once():
     error = None
 
     try:
-        # "Today" is fixed for this cycle (configured timezone) and used
-        # consistently for bucket recalculation, the LLM prompt, and the
-        # buckets of any actions applied below. A cycle crossing midnight
-        # is corrected by next cycle's recalculation.
-        today = today_in_timezone(Config.TIMEZONE)
+        # "Today" is fixed for this cycle in the chosen timezone (explicit
+        # TIMEZONE, else this user's Roundcube preference, else UTC) and
+        # used consistently for bucket recalculation, the LLM prompt, and
+        # the buckets of any actions applied below. A cycle crossing
+        # midnight is corrected by next cycle's recalculation. An invalid
+        # explicit TIMEZONE raises here and fails the run.
+        timezone_name = _resolve_timezone(user_id)
+        today = today_in_timezone(timezone_name)
 
-        # Opt-in backfill of pre-ownership NULL rows (see README). Off by
-        # default; idempotent when on.
-        if Config.BACKFILL_NULL_USER_ROWS:
-            db.claim_null_user_rows(user_id)
+        # Backfill of pre-ownership NULL rows (auto by default; see
+        # _maybe_claim_null_user_rows). Must run before processed UIDs
+        # are read below so claimed emails are not processed again. If
+        # the auto IMAP check fails, this raises and the run is recorded
+        # failed (mail is retried next cycle, unprocessed).
+        _maybe_claim_null_user_rows(user_id)
 
         # Refresh due buckets every cycle: before the "no emails" / "no new
         # emails" early returns below, and before IMAP/LLM calls that might
         # fail, so "today"/"tomorrow" never go stale.
         db.recalculate_due_buckets(user_id, today)
 
-        since_date = imap_client.get_lookback_date()
+        since_date = imap_client.get_lookback_date(timezone_name)
 
         # Fetch oldest unprocessed emails first (worker passes this user's
         # processed UIDs so a backlog drains over several runs). The
@@ -134,7 +317,8 @@ def run_once():
         # Call LLM. Any failure (outage, invalid JSON, ...) propagates:
         # the emails below are only recorded inside the transaction that
         # also applies the actions, so they are retried next cycle.
-        actions = llm_client.call_llm(current_items, new_emails, today=today)
+        actions = llm_client.call_llm(current_items, new_emails, today=today,
+                                      timezone_name=timezone_name)
 
         # Enrich add actions with source_folder (LLM doesn't know IMAP folder names)
         if actions:
@@ -183,8 +367,10 @@ def main():
              Config.ROUNDCUBE_USER, Config.ROUNDCUBE_MAIL_HOST, Config.ROUNDCUBE_DB_PREFIX)
     log.info("  LLM: %s (model=%s)", Config.LLM_API_URL, Config.LLM_MODEL)
     log.info("  DB: %s@%s:%d/%s", Config.DB_USER, Config.DB_HOST, Config.DB_PORT, Config.DB_NAME)
-    log.info("  Timezone: %s, backfill NULL user rows: %s",
-             Config.TIMEZONE, Config.BACKFILL_NULL_USER_ROWS)
+    log.info("  Timezone: explicit TIMEZONE=%r (else Roundcube preference, else UTC), "
+             "backfill NULL user rows: %s",
+             (Config.TIMEZONE or "").strip() or "<unset>",
+             Config.BACKFILL_NULL_USER_ROWS)
     log.info("  Poll interval: %ds, Lookback: %d days", Config.POLL_INTERVAL, Config.LOOKBACK_DAYS)
 
     _init_db_with_retry()
