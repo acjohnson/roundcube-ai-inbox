@@ -1,6 +1,12 @@
 import os
 
 
+def _env_bool(value, default=False):
+    if value is None:
+        return default
+    return value.strip().lower() in ("true", "1", "yes", "on")
+
+
 class Config:
     # IMAP
     IMAP_HOST = os.environ.get("IMAP_HOST", "localhost")
@@ -27,7 +33,29 @@ class Config:
     DB_USER = os.environ.get("DB_USER", "roundcube")
     DB_PASSWORD = os.environ.get("DB_PASSWORD", "")
 
+    # Roundcube user ownership. This worker serves exactly one mailbox;
+    # user_id is resolved from Roundcube's `users` table in the same DB.
+    # ROUNDCUBE_USER defaults to IMAP_USER when unset/empty.
+    ROUNDCUBE_USER = os.environ.get("ROUNDCUBE_USER") or IMAP_USER
+    # Optional extra match on users.mail_host (for deployments where the
+    # same username exists for several mail hosts).
+    ROUNDCUBE_MAIL_HOST = os.environ.get("ROUNDCUBE_MAIL_HOST", "")
+    # Optional prefix for the `users` table ONLY (ai_inbox_* tables are
+    # always unprefixed). E.g. "rc_" if Roundcube is installed with a prefix.
+    ROUNDCUBE_DB_PREFIX = os.environ.get("ROUNDCUBE_DB_PREFIX", "")
+    # Opt-in one-off backfill: assign pre-existing rows whose user_id IS NULL
+    # (written before user ownership existed) to this worker's resolved user.
+    # Only safe if this worker's mailbox was the only writer to the database;
+    # see README "Upgrading". Default off.
+    BACKFILL_NULL_USER_ROWS = _env_bool(os.environ.get("BACKFILL_NULL_USER_ROWS"), default=False)
+
+    # What "today" means for due dates / due buckets (IANA name, e.g.
+    # "America/Chicago"). Default UTC.
+    TIMEZONE = os.environ.get("TIMEZONE", "UTC") or "UTC"
+
     # Processing
+    # First-run baseline window only; after a user has processed mail the
+    # fetch is by UID baseline regardless of age (see imap_client).
     LOOKBACK_DAYS = int(os.environ.get("LOOKBACK_DAYS", "7"))
     POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "900"))  # seconds (15 min)
     MAX_EMAILS_PER_RUN = int(os.environ.get("MAX_EMAILS_PER_RUN", "50"))

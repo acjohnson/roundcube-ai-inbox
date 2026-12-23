@@ -1,231 +1,824 @@
 import logging
-from datetime import datetime, timezone
+import queue
+import re
+import threading
+import time
 
 import pymysql
 import pymysql.cursors
+from pymysql.err import OperationalError
 
 from config import Config
+from due_dates import compute_due_bucket, parse_due_date
 
 log = logging.getLogger(__name__)
 
+_KNOWN_OPS = ("add", "update", "cancel", "complete")
+_PREFIX_RE = re.compile(r"^[A-Za-z0-9_]*$")
+_INT_RE = re.compile(r"^-?\d+$")
+
+# Index names (checked before adding, so migrations are idempotent and
+# tolerate admins having added the user_id columns by hand).
+_ITEMS_USER_STATUS_INDEX = "idx_user_status"
+_RUNS_USER_STARTED_INDEX = "idx_user_started_at"
+_EMAILS_OLD_UNIQUE = "uq_uid_folder"
+_EMAILS_NEW_UNIQUE = "uq_user_uid_folder"
+
+
+# --- Connection pooling + retry -------------------------------------------
+# The worker is single-threaded and sequential, but it opens a connection
+# for almost every query; pooling avoids a TCP/auth handshake per query.
+# A pooled connection is only reused after rollback() on release (so no
+# transaction/snapshot leaks between operations) and ping(reconnect=True)
+# on checkout (so a connection killed by a server restart/timeout is
+# discarded and replaced). Physical connects retry transient
+# OperationalErrors with exponential backoff.
+_CONNECT_MAX_ATTEMPTS = 3
+_CONNECT_RETRY_DELAY = 1.0  # base seconds, doubles each attempt
+_POOL_MAX_IDLE = 4
+_pool_lock = threading.Lock()
+_pools = {}  # pool key -> queue.Queue of idle physical connections
+
+
+def _pool_key():
+    # Includes the password so changing credentials never reuses a stale
+    # pool; the key is only held in memory and never logged.
+    return (Config.DB_HOST, Config.DB_PORT, Config.DB_NAME,
+            Config.DB_USER, Config.DB_PASSWORD)
+
+
+def _pool_for(key):
+    with _pool_lock:
+        pool = _pools.get(key)
+        if pool is None:
+            pool = queue.Queue(maxsize=_POOL_MAX_IDLE)
+            _pools[key] = pool
+        return pool
+
+
+def _discard(conn):
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _release(conn, pool):
+    try:
+        conn.rollback()
+    except Exception:
+        _discard(conn)
+        return
+    try:
+        pool.put_nowait(conn)
+    except queue.Full:
+        _discard(conn)
+
+
+class _PooledConnection:
+    """Wrapper whose close() returns the connection to the pool."""
+
+    __slots__ = ("_conn", "_pool", "_closed")
+
+    def __init__(self, conn, pool):
+        self._conn = conn
+        self._pool = pool
+        self._closed = False
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        _release(self._conn, self._pool)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _new_connection():
+    last_error = None
+    for attempt in range(1, _CONNECT_MAX_ATTEMPTS + 1):
+        try:
+            return pymysql.connect(
+                host=Config.DB_HOST,
+                port=Config.DB_PORT,
+                database=Config.DB_NAME,
+                user=Config.DB_USER,
+                password=Config.DB_PASSWORD,
+                charset="utf8mb4",
+                cursorclass=pymysql.cursors.DictCursor,
+                autocommit=False,
+            )
+        except OperationalError as e:
+            last_error = e
+            if attempt < _CONNECT_MAX_ATTEMPTS:
+                delay = _CONNECT_RETRY_DELAY * (2 ** (attempt - 1))
+                log.warning("Database connection attempt %d/%d failed: %s. "
+                            "Retrying in %ss...", attempt, _CONNECT_MAX_ATTEMPTS, e, delay)
+                time.sleep(delay)
+    raise last_error
+
 
 def get_connection():
-    return pymysql.connect(
-        host=Config.DB_HOST,
-        port=Config.DB_PORT,
-        database=Config.DB_NAME,
-        user=Config.DB_USER,
-        password=Config.DB_PASSWORD,
-        charset="utf8mb4",
-        cursorclass=pymysql.cursors.DictCursor,
-        autocommit=False,
+    pool = _pool_for(_pool_key())
+    while True:
+        try:
+            conn = pool.get_nowait()
+        except queue.Empty:
+            return _PooledConnection(_new_connection(), pool)
+        try:
+            conn.ping(reconnect=True)
+            return _PooledConnection(conn, pool)
+        except Exception as e:
+            log.warning("Discarding stale pooled DB connection (%s); "
+                        "opening a fresh one", e)
+            _discard(conn)
+
+
+def _reset_connection_pool():
+    """Close all pooled connections. For tests."""
+    with _pool_lock:
+        pools = list(_pools.values())
+        _pools.clear()
+    for pool in pools:
+        while True:
+            try:
+                _discard(pool.get_nowait())
+            except queue.Empty:
+                break
+
+
+# --------------------------------------------------------------------------
+# Schema / migrations
+# --------------------------------------------------------------------------
+
+def _column_exists(cur, table, column):
+    cur.execute(
+        "SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND COLUMN_NAME = %s",
+        (Config.DB_NAME, table, column),
     )
+    row = cur.fetchone()
+    return bool(row and row["cnt"])
+
+
+def _add_column_if_missing(cur, table, column, definition):
+    """``table``/``column``/``definition`` are internal constants only."""
+    if _column_exists(cur, table, column):
+        return False
+    cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    log.info("Migration: added %s.%s", table, column)
+    return True
+
+
+def _index_exists(cur, table, index_name):
+    cur.execute(
+        "SELECT COUNT(*) AS cnt FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND INDEX_NAME = %s",
+        (Config.DB_NAME, table, index_name),
+    )
+    row = cur.fetchone()
+    return bool(row and row["cnt"])
+
+
+def _add_index_if_missing(cur, table, index_name, columns):
+    if _index_exists(cur, table, index_name):
+        return False
+    cur.execute(f"ALTER TABLE {table} ADD INDEX {index_name} ({columns})")
+    log.info("Migration: added index %s on %s (%s)", index_name, table, columns)
+    return True
 
 
 def init_db():
-    """Create tables if they don't exist."""
+    """Create tables if they don't exist; migrate existing ones in place.
+
+    Migrations are idempotent (checked before adding) and tolerate the
+    ``user_id`` columns on ai_inbox_items/ai_inbox_runs already having been
+    added manually by an admin following the plugin README.
+    """
     conn = get_connection()
     cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS ai_inbox_emails (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            uid VARCHAR(255) NOT NULL,
-            folder VARCHAR(255) NOT NULL DEFAULT 'INBOX',
-            subject TEXT,
-            sender TEXT,
-            date DATETIME,
-            processed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE KEY uq_uid_folder (uid, folder)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS ai_inbox_items (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            title TEXT NOT NULL,
-            description TEXT,
-            due_bucket VARCHAR(50) NOT NULL DEFAULT 'other',
-            status VARCHAR(20) NOT NULL DEFAULT 'active',
-            source_uid VARCHAR(255),
-            source_folder VARCHAR(255) DEFAULT 'INBOX',
-            source_subject TEXT,
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS ai_inbox_runs (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            finished_at DATETIME,
-            emails_processed INT DEFAULT 0,
-            items_added INT DEFAULT 0,
-            items_updated INT DEFAULT 0,
-            items_cancelled INT DEFAULT 0,
-            items_completed INT DEFAULT 0,
-            error TEXT
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-    """)
-    # Migration: add source_folder to existing ai_inbox_items table
-    cur.execute(
-        "SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS "
-        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'ai_inbox_items' AND COLUMN_NAME = 'source_folder'",
-        (Config.DB_NAME,),
-    )
-    row = cur.fetchone()
-    if row and row["cnt"] == 0:
-        cur.execute(
-            "ALTER TABLE ai_inbox_items ADD COLUMN source_folder VARCHAR(255) DEFAULT 'INBOX' "
-            "AFTER source_uid"
-        )
-        log.info("Migration: added source_folder column to ai_inbox_items")
+    try:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ai_inbox_emails (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                user_id INT UNSIGNED NULL,
+                uid VARCHAR(255) NOT NULL,
+                folder VARCHAR(255) NOT NULL DEFAULT 'INBOX',
+                subject TEXT,
+                sender TEXT,
+                date DATETIME,
+                processed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE KEY uq_user_uid_folder (user_id, uid, folder)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ai_inbox_items (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                user_id INT UNSIGNED NULL,
+                title TEXT NOT NULL,
+                description TEXT,
+                due_bucket VARCHAR(50) NOT NULL DEFAULT 'other',
+                due_date DATE NULL,
+                status VARCHAR(20) NOT NULL DEFAULT 'active',
+                source_uid VARCHAR(255),
+                source_folder VARCHAR(255) DEFAULT 'INBOX',
+                source_subject TEXT,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                KEY idx_user_status (user_id, status)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ai_inbox_runs (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                user_id INT UNSIGNED NULL,
+                started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                finished_at DATETIME,
+                emails_processed INT DEFAULT 0,
+                items_added INT DEFAULT 0,
+                items_updated INT DEFAULT 0,
+                items_cancelled INT DEFAULT 0,
+                items_completed INT DEFAULT 0,
+                error TEXT,
+                KEY idx_user_started_at (user_id, started_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """)
 
-    conn.commit()
-    cur.close()
-    conn.close()
+        # --- Columns (checked before adding) ---
+        _add_column_if_missing(cur, "ai_inbox_emails", "user_id", "INT UNSIGNED NULL AFTER id")
+        _add_column_if_missing(cur, "ai_inbox_items", "user_id", "INT UNSIGNED NULL AFTER id")
+        _add_column_if_missing(cur, "ai_inbox_runs", "user_id", "INT UNSIGNED NULL AFTER id")
+        _add_column_if_missing(cur, "ai_inbox_items", "due_date", "DATE NULL AFTER due_bucket")
+        _add_column_if_missing(
+            cur, "ai_inbox_items", "source_folder", "VARCHAR(255) DEFAULT 'INBOX' AFTER source_uid"
+        )
+
+        # --- ai_inbox_emails unique key: (uid, folder) -> (user_id, uid, folder) ---
+        # Must run after user_id exists. Pre-existing rows all have
+        # user_id NULL, and NULLs are distinct in a MySQL unique index, so
+        # creating the new key cannot fail on their duplicates.
+        has_old_unique = _index_exists(cur, "ai_inbox_emails", _EMAILS_OLD_UNIQUE)
+        has_new_unique = _index_exists(cur, "ai_inbox_emails", _EMAILS_NEW_UNIQUE)
+        if has_old_unique and not has_new_unique:
+            cur.execute(
+                "ALTER TABLE ai_inbox_emails "
+                f"DROP INDEX {_EMAILS_OLD_UNIQUE}, "
+                f"ADD UNIQUE KEY {_EMAILS_NEW_UNIQUE} (user_id, uid, folder)"
+            )
+            log.info("Migration: ai_inbox_emails unique key is now (user_id, uid, folder)")
+        elif has_old_unique and has_new_unique:
+            # Interrupted earlier migration: finish dropping the old key.
+            cur.execute(f"ALTER TABLE ai_inbox_emails DROP INDEX {_EMAILS_OLD_UNIQUE}")
+            log.info("Migration: dropped legacy ai_inbox_emails unique key")
+        elif not has_new_unique:
+            cur.execute(
+                f"ALTER TABLE ai_inbox_emails ADD UNIQUE KEY {_EMAILS_NEW_UNIQUE} (user_id, uid, folder)"
+            )
+            log.info("Migration: added ai_inbox_emails unique key (user_id, uid, folder)")
+
+        # --- Indexes ---
+        _add_index_if_missing(cur, "ai_inbox_items", _ITEMS_USER_STATUS_INDEX, "user_id, status")
+        _add_index_if_missing(cur, "ai_inbox_runs", _RUNS_USER_STARTED_INDEX, "user_id, started_at")
+
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
     log.info("Database initialized")
 
 
-def get_processed_uids(folder):
-    """Get all processed email UIDs for the given folder."""
+# --------------------------------------------------------------------------
+# Roundcube user resolution / ownership backfill
+# --------------------------------------------------------------------------
+
+def _users_table_name():
+    prefix = Config.ROUNDCUBE_DB_PREFIX or ""
+    if not _PREFIX_RE.match(prefix):
+        raise ValueError(f"Invalid ROUNDCUBE_DB_PREFIX {prefix!r}: must be alphanumeric/underscore")
+    return f"{prefix}users"
+
+
+def resolve_roundcube_user_id():
+    """Resolve this worker's Roundcube ``users.user_id`` by username.
+
+    Matches ``username = ROUNDCUBE_USER`` (default IMAP_USER), optionally
+    narrowed by ``mail_host = ROUNDCUBE_MAIL_HOST`` when that is set.
+
+    Returns the user_id, or ``None`` when there is no match (Roundcube
+    creates the row at first login) or more than one match -- callers must
+    not guess in either case.
+    """
+    username = Config.ROUNDCUBE_USER
+    mail_host = Config.ROUNDCUBE_MAIL_HOST or ""
+    table = _users_table_name()
+
     conn = get_connection()
     cur = conn.cursor()
-    cur.execute("SELECT uid FROM ai_inbox_emails WHERE folder = %s", (folder,))
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-    return {row["uid"] for row in rows}
-
-
-def record_email(uid, folder, subject, sender, date):
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute(
-        """INSERT IGNORE INTO ai_inbox_emails (uid, folder, subject, sender, date)
-           VALUES (%s, %s, %s, %s, %s)""",
-        (uid, folder, subject, sender, date),
-    )
-    conn.commit()
-    cur.close()
-    conn.close()
-
-
-def get_active_items():
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT id, title, description, due_bucket, status, source_uid, source_folder, source_subject "
-        "FROM ai_inbox_items WHERE status = 'active' ORDER BY due_bucket, updated_at DESC"
-    )
-    items = cur.fetchall()
-    cur.close()
-    conn.close()
-    return items
-
-
-def apply_actions(actions):
-    """Apply LLM-recommended actions to the items table. Returns counts."""
-    counts = {"added": 0, "updated": 0, "cancelled": 0, "completed": 0}
-    conn = get_connection()
-    cur = conn.cursor()
-    now = datetime.now(timezone.utc)
-
-    for action in actions:
-        op = action.get("op", "").lower()
-
-        if op == "add":
+    try:
+        if mail_host:
             cur.execute(
-                """INSERT INTO ai_inbox_items (title, description, due_bucket, status, source_uid, source_folder, source_subject)
-                   VALUES (%s, %s, %s, 'active', %s, %s, %s)""",
-                (
-                    action.get("title", ""),
-                    action.get("description"),
-                    action.get("due_bucket", "other"),
-                    action.get("source_uid"),
-                    action.get("source_folder", "INBOX"),
-                    action.get("source_subject"),
-                ),
+                f"SELECT user_id FROM `{table}` WHERE username = %s AND mail_host = %s",
+                (username, mail_host),
             )
-            counts["added"] += 1
+        else:
+            cur.execute(
+                f"SELECT user_id FROM `{table}` WHERE username = %s",
+                (username,),
+            )
+        rows = cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
 
-        elif op == "update":
-            item_id = action.get("item_id")
-            if item_id:
-                cur.execute(
-                    """UPDATE ai_inbox_items SET title=%s, description=%s, due_bucket=%s
-                       WHERE id=%s""",
-                    (
-                        action.get("title"),
-                        action.get("description"),
-                        action.get("due_bucket"),
-                        item_id,
-                    ),
-                )
-                counts["updated"] += 1
+    if len(rows) == 1:
+        return int(rows[0]["user_id"])
+    if not rows:
+        log.error(
+            "No Roundcube user found for username %r%s in %s.%s. "
+            "Roundcube creates this row at first login; the user may not "
+            "have logged in yet. Not processing mail this cycle; will retry.",
+            username,
+            f" with mail_host {mail_host!r}" if mail_host else "",
+            Config.DB_NAME,
+            table,
+        )
+        return None
+    log.error(
+        "Ambiguous Roundcube user: %d rows in %s.%s match username %r%s. "
+        "Set ROUNDCUBE_MAIL_HOST (and/or ROUNDCUBE_USER) to identify this "
+        "worker''s mailbox. Not processing mail this cycle; will retry.",
+        len(rows),
+        Config.DB_NAME,
+        table,
+        username,
+        f" with mail_host {mail_host!r}" if mail_host else "",
+    )
+    return None
 
-        elif op == "cancel":
-            item_id = action.get("item_id")
-            if item_id:
-                cur.execute(
-                    "UPDATE ai_inbox_items SET status='cancelled' WHERE id=%s",
-                    (item_id,),
-                )
-                counts["cancelled"] += 1
 
-        elif op == "complete":
-            item_id = action.get("item_id")
-            if item_id:
-                cur.execute(
-                    "UPDATE ai_inbox_items SET status='completed' WHERE id=%s",
-                    (item_id,),
-                )
-                counts["completed"] += 1
+def claim_null_user_rows(user_id):
+    """Assign NULL-owner rows in all three tables to ``user_id`` (opt-in).
 
-    conn.commit()
-    cur.close()
-    conn.close()
+    Only safe when this worker's mailbox was the only writer to the
+    database (see README upgrade section). Idempotent.
+    """
+    counts = {}
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        for table in ("ai_inbox_emails", "ai_inbox_items", "ai_inbox_runs"):
+            cur.execute(f"UPDATE {table} SET user_id = %s WHERE user_id IS NULL", (user_id,))
+            counts[table] = cur.rowcount
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+    if any(counts.values()):
+        log.info("Backfilled NULL user_id rows to user_id=%s: %s", user_id, counts)
     return counts
 
 
-def start_run():
+# --------------------------------------------------------------------------
+# Emails / items queries (always scoped by user_id)
+# --------------------------------------------------------------------------
+
+def get_processed_uids(user_id, folder):
+    """Get all processed email UIDs for this user and folder."""
     conn = get_connection()
     cur = conn.cursor()
-    cur.execute("INSERT INTO ai_inbox_runs (started_at) VALUES (NOW())")
-    run_id = cur.lastrowid
-    conn.commit()
-    cur.close()
-    conn.close()
-    return run_id
+    try:
+        cur.execute(
+            "SELECT uid FROM ai_inbox_emails WHERE user_id = %s AND folder = %s",
+            (user_id, folder),
+        )
+        rows = cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
+    return {row["uid"] for row in rows}
 
 
-def finish_run(run_id, emails_processed, counts, error=None):
-    conn = get_connection()
-    cur = conn.cursor()
+def _insert_email_cur(cur, user_id, folder, email):
     cur.execute(
-        """UPDATE ai_inbox_runs SET finished_at=NOW(), emails_processed=%s,
-           items_added=%s, items_updated=%s, items_cancelled=%s, items_completed=%s, error=%s
-           WHERE id=%s""",
+        """INSERT IGNORE INTO ai_inbox_emails (user_id, uid, folder, subject, sender, date)
+           VALUES (%s, %s, %s, %s, %s, %s)""",
         (
-            emails_processed,
-            counts.get("added", 0),
-            counts.get("updated", 0),
-            counts.get("cancelled", 0),
-            counts.get("completed", 0),
-            error,
-            run_id,
+            user_id,
+            str(email["uid"]),
+            folder,
+            email.get("subject"),
+            email.get("sender"),
+            email.get("date"),
         ),
     )
-    conn.commit()
-    cur.close()
-    conn.close()
 
 
-def get_last_run_info():
+def record_email(user_id, uid, folder, subject, sender, date):
+    """Record one email as processed (own transaction).
+
+    The worker's normal path records emails inside the same transaction as
+    applying actions (see apply_actions_and_record_emails); this helper is
+    kept for callers/tests that record a single email on its own.
+    """
     conn = get_connection()
     cur = conn.cursor()
-    cur.execute(
-        "SELECT finished_at, emails_processed, error FROM ai_inbox_runs ORDER BY started_at DESC LIMIT 1"
+    try:
+        _insert_email_cur(
+            cur, user_id, folder,
+            {"uid": uid, "subject": subject, "sender": sender, "date": date},
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
+def get_active_items(user_id):
+    """This user's active items only -- never another user's.
+
+    Ordered by due_date (dated items first, soonest first; undated items
+    last) rather than alphabetically by due_bucket, so the LLM prompt
+    reads chronologically. Ties fall back to most-recently-updated.
+    """
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT id, user_id, title, description, due_bucket, due_date, status,
+                      source_uid, source_folder, source_subject, created_at, updated_at
+               FROM ai_inbox_items
+               WHERE user_id = %s AND status = 'active'
+               ORDER BY due_date IS NULL ASC, due_date ASC, updated_at DESC, id ASC""",
+            (user_id,),
+        )
+        # PyMySQL fetchall() returns () for an empty result set and a list
+        # otherwise; normalise to list for a consistent return type.
+        items = list(cur.fetchall())
+    finally:
+        cur.close()
+        conn.close()
+    return items
+
+
+def recalculate_due_buckets(user_id, today):
+    """Recompute due_bucket from due_date for this user's dated active items.
+
+    Only rows with a due_date are touched. Undated rows keep whatever bucket
+    they already have, which is exactly right for both cases that arise:
+
+    * legacy (pre-due_date) items: their old LLM-chosen bucket is preserved
+      -- we do not invent a date for them; and
+    * new items created with no date: apply_actions already stored bucket
+      'other' at insert/update time, so leaving them alone keeps that.
+
+    ``updated_at`` is written back with its existing value so the
+    ON UPDATE CURRENT_TIMESTAMP behaviour does not fire (the plugin sorts
+    by updated_at, and a pure bucket refresh is not an item update).
+    Returns the number of rows changed.
+    """
+    conn = get_connection()
+    cur = conn.cursor()
+    changed = 0
+    try:
+        cur.execute(
+            """SELECT id, due_bucket, due_date, updated_at
+               FROM ai_inbox_items
+               WHERE user_id = %s AND status = 'active' AND due_date IS NOT NULL""",
+            (user_id,),
+        )
+        rows = cur.fetchall()
+        for row in rows:
+            new_bucket = compute_due_bucket(row["due_date"], today)
+            if new_bucket != row["due_bucket"]:
+                cur.execute(
+                    """UPDATE ai_inbox_items
+                       SET due_bucket = %s, updated_at = %s
+                       WHERE id = %s AND user_id = %s""",
+                    (new_bucket, row["updated_at"], row["id"], user_id),
+                )
+                if cur.rowcount:
+                    changed += 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+    if changed:
+        log.info("Recalculated due_bucket for %d item(s) of user_id=%s", changed, user_id)
+    return changed
+
+
+# --------------------------------------------------------------------------
+# Applying LLM actions (+ recording emails) in ONE transaction
+# --------------------------------------------------------------------------
+
+def _normalize_item_id(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and _INT_RE.match(value.strip()):
+        return int(value.strip())
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _validated_source_uid(action, batch_uids):
+    raw = action.get("source_uid")
+    if raw is None:
+        return None
+    if str(raw) in batch_uids:
+        return str(raw)
+    log.warning(
+        "Action source_uid %r is not in this batch; storing NULL instead", raw
     )
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
+    return None
+
+
+def _apply_actions_cur(cur, actions, user_id, folder, valid_item_ids, batch_uids, today):
+    counts = {"added": 0, "updated": 0, "cancelled": 0, "completed": 0}
+
+    if valid_item_ids is None:
+        # Fall back to this user's active items in the database. Still
+        # scoped by user_id, so another user's item can never be acted on.
+        cur.execute(
+            "SELECT id FROM ai_inbox_items WHERE user_id = %s AND status = 'active'",
+            (user_id,),
+        )
+        valid_item_ids = {row["id"] for row in cur.fetchall()}
+    valid_ids = set()
+    for raw_id in valid_item_ids:
+        normalized = _normalize_item_id(raw_id)
+        if normalized is not None:
+            valid_ids.add(normalized)
+    batch = {str(uid) for uid in (batch_uids or set())}
+
+    for action in actions or []:
+        if not isinstance(action, dict):
+            log.warning("Skipping invalid action (not an object): %r", action)
+            continue
+        op_raw = action.get("op")
+        if not isinstance(op_raw, str) or not op_raw.strip():
+            log.warning("Skipping invalid action (missing/blank op): %r", action)
+            continue
+        op = op_raw.strip().lower()
+        if op not in _KNOWN_OPS:
+            log.warning("Skipping invalid action (unknown op %r): %r", op_raw, action)
+            continue
+
+        if op == "add":
+            title = action.get("title")
+            if not isinstance(title, str) or not title.strip():
+                log.warning("Skipping invalid add action (missing/empty title): %r", action)
+                continue
+            description = action.get("description")
+            if description is not None and not isinstance(description, str):
+                log.warning("Skipping invalid add action (description must be a string): %r", action)
+                continue
+            due_date = parse_due_date(action.get("due_date")) if "due_date" in action else None
+            source_folder = action.get("source_folder")
+            if not isinstance(source_folder, str) or not source_folder.strip():
+                source_folder = folder
+            source_subject = action.get("source_subject")
+            if not isinstance(source_subject, str):
+                source_subject = None
+            cur.execute(
+                """INSERT INTO ai_inbox_items
+                       (user_id, title, description, due_bucket, due_date, status,
+                        source_uid, source_folder, source_subject)
+                   VALUES (%s, %s, %s, %s, %s, 'active', %s, %s, %s)""",
+                (
+                    user_id,
+                    title.strip(),
+                    description,
+                    compute_due_bucket(due_date, today),
+                    due_date,
+                    _validated_source_uid(action, batch),
+                    source_folder,
+                    source_subject,
+                ),
+            )
+            counts["added"] += 1
+            continue
+
+        # update / cancel / complete all act on an existing item, which must
+        # be one of the active items sent to the LLM in this prompt.
+        item_id = _normalize_item_id(action.get("item_id"))
+        if item_id is None or item_id not in valid_ids:
+            log.warning(
+                "Skipping invalid %s action (item_id %r was not one of the "
+                "active items sent in this prompt): %r",
+                op, action.get("item_id"), action,
+            )
+            continue
+
+        if op == "cancel":
+            cur.execute(
+                "UPDATE ai_inbox_items SET status = 'cancelled' "
+                "WHERE id = %s AND user_id = %s AND status = 'active'",
+                (item_id, user_id),
+            )
+            if cur.rowcount:
+                counts["cancelled"] += 1
+            continue
+
+        if op == "complete":
+            cur.execute(
+                "UPDATE ai_inbox_items SET status = 'completed' "
+                "WHERE id = %s AND user_id = %s AND status = 'active'",
+                (item_id, user_id),
+            )
+            if cur.rowcount:
+                counts["completed"] += 1
+            continue
+
+        # update: change only the fields that were provided. In particular
+        # a missing due_date leaves the stored date (and, for legacy undated
+        # items, the stored bucket) alone, while an explicitly provided
+        # due_date -- including null/invalid, i.e. None -- resets both.
+        assignments = []
+        params = []
+        skip_action = False
+
+        if "title" in action:
+            title = action.get("title")
+            if not isinstance(title, str) or not title.strip():
+                log.warning(
+                    "Skipping invalid update action (title provided but "
+                    "missing/empty): %r", action,
+                )
+                skip_action = True
+            else:
+                assignments.append("title = %s")
+                params.append(title.strip())
+        if not skip_action and "description" in action:
+            description = action.get("description")
+            if description is not None and not isinstance(description, str):
+                log.warning(
+                    "Skipping invalid update action (description must be a "
+                    "string or null): %r", action,
+                )
+                skip_action = True
+            else:
+                assignments.append("description = %s")
+                params.append(description)
+        if not skip_action and "due_date" in action:
+            due_date = parse_due_date(action.get("due_date"))
+            assignments.append("due_date = %s")
+            params.append(due_date)
+            assignments.append("due_bucket = %s")
+            params.append(compute_due_bucket(due_date, today))
+
+        if skip_action:
+            continue
+        if not assignments:
+            log.warning(
+                "Skipping invalid update action (no updatable fields "
+                "provided): %r", action,
+            )
+            continue
+
+        cur.execute(
+            f"UPDATE ai_inbox_items SET {', '.join(assignments)} "
+            "WHERE id = %s AND user_id = %s AND status = 'active'",
+            (*params, item_id, user_id),
+        )
+        if cur.rowcount:
+            counts["updated"] += 1
+
+    return counts
+
+
+def apply_actions_and_record_emails(actions, emails, user_id, folder,
+                                    valid_item_ids=None, batch_uids=None, today=None):
+    """Apply actions and record emails as processed, in ONE transaction.
+
+    Invalid actions are skipped and logged (see _apply_actions_cur); a
+    database error anywhere rolls back both the actions and the email
+    records, so the batch is retried next cycle with no duplicates and no
+    losses. ``emails`` is an iterable of email dicts (uid/subject/sender/
+    date) from this batch.
+    """
+    if today is None:
+        from due_dates import today_in_timezone
+
+        today = today_in_timezone()
+    emails = list(emails or [])
+    if batch_uids is None:
+        batch_uids = {str(email["uid"]) for email in emails}
+
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        counts = _apply_actions_cur(
+            cur, actions, user_id, folder, valid_item_ids, batch_uids, today
+        )
+        for email in emails:
+            _insert_email_cur(cur, user_id, folder, email)
+        conn.commit()
+        return counts
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
+def apply_actions(actions, user_id, folder=None, valid_item_ids=None,
+                  batch_uids=None, today=None):
+    """Apply LLM actions for one user (no email recording). See above."""
+    if folder is None:
+        folder = Config.IMAP_FOLDER
+    return apply_actions_and_record_emails(
+        actions, [], user_id, folder,
+        valid_item_ids=valid_item_ids, batch_uids=batch_uids, today=today,
+    )
+
+
+# --------------------------------------------------------------------------
+# Runs
+# --------------------------------------------------------------------------
+
+def start_run(user_id):
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO ai_inbox_runs (user_id, started_at) VALUES (%s, NOW())",
+            (user_id,),
+        )
+        run_id = cur.lastrowid
+        conn.commit()
+        return run_id
+    finally:
+        cur.close()
+        conn.close()
+
+
+def finish_run(run_id, emails_processed, counts, error=None, *, user_id):
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """UPDATE ai_inbox_runs SET finished_at = NOW(), emails_processed = %s,
+                   items_added = %s, items_updated = %s, items_cancelled = %s,
+                   items_completed = %s, error = %s
+               WHERE id = %s AND user_id = %s""",
+            (
+                emails_processed,
+                counts.get("added", 0),
+                counts.get("updated", 0),
+                counts.get("cancelled", 0),
+                counts.get("completed", 0),
+                error,
+                run_id,
+                user_id,
+            ),
+        )
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+
+
+def get_last_run_info(user_id):
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT finished_at, emails_processed, error FROM ai_inbox_runs "
+            "WHERE user_id = %s ORDER BY started_at DESC LIMIT 1",
+            (user_id,),
+        )
+        row = cur.fetchone()
+    finally:
+        cur.close()
+        conn.close()
     return row

@@ -1,12 +1,23 @@
 import json
 import logging
 import time
+from datetime import datetime
 
 import requests
 
 from config import Config
+from due_dates import today_in_timezone
 
 log = logging.getLogger(__name__)
+
+
+class LLMResponseError(ValueError):
+    """The LLM response was not usable JSON array output.
+
+    Raised instead of returning [] so callers record the run as failed and
+    retry the same emails next cycle. A genuinely empty list ([]) is still
+    a success.
+    """
 
 TRIAGE_SYSTEM_PROMPT = """You are an email triage assistant. Identify which emails contain actionable items worth tracking.
 
@@ -39,15 +50,21 @@ You receive the current list of tracked items and relevant new emails. Your job 
 
 Rules:
 - Only track actionable items (appointments, deadlines, tasks, follow-ups).
-- due_bucket must be one of: "today", "tomorrow", "this_week", "other"
+- due_date must be a real calendar date in YYYY-MM-DD format, or null if no
+  date is mentioned. Do not invent dates, and never return a due_bucket.
+- Resolve relative dates ("tomorrow", "next Friday", "in three days") in an
+  email against THAT EMAIL'S date, not against today. The user message tells
+  you today's date for emails dated today; each email also shows its own date.
+- For "update", include only the fields you are changing. To clear a date,
+  set "due_date": null explicitly.
 - Be concise in titles (under 80 chars). Use description for details.
 - If an email cancels or reschedules something, cancel the old item and add the new one.
 - Respond ONLY with a JSON array. No markdown, no explanation.
 
 JSON format:
 [
-  {"op": "add", "title": "...", "description": "...", "due_bucket": "today", "source_uid": "...", "source_subject": "..."},
-  {"op": "update", "item_id": 1, "title": "...", "description": "...", "due_bucket": "tomorrow"},
+  {"op": "add", "title": "...", "description": "...", "due_date": "2026-01-15", "source_uid": "...", "source_subject": "..."},
+  {"op": "update", "item_id": 1, "title": "...", "description": "...", "due_date": "2026-01-16"},
   {"op": "cancel", "item_id": 2},
   {"op": "complete", "item_id": 3}
 ]
@@ -55,8 +72,13 @@ JSON format:
 If there are no changes, respond with an empty array: []"""
 
 
-def call_llm(current_items, new_emails):
-    """Multi-pass LLM call: triage then reconcile."""
+def call_llm(current_items, new_emails, today=None):
+    """Multi-pass LLM call: triage then reconcile.
+
+    ``today`` is a ``date`` in the configured timezone; computed from
+    TIMEZONE when not supplied. Raises LLMResponseError (or a transport
+    error) on failure -- callers must not treat that as "nothing to do".
+    """
     if not new_emails:
         return []
 
@@ -68,7 +90,7 @@ def call_llm(current_items, new_emails):
         return []
 
     # Pass 2: Reconcile — produce actions from relevant emails
-    actions = _reconcile(current_items, relevant_emails)
+    actions = _reconcile(current_items, relevant_emails, today=today)
     log.info("Reconcile: %d actions", len(actions))
     return actions
 
@@ -85,9 +107,9 @@ def _triage(new_emails):
     return relevant
 
 
-def _reconcile(current_items, relevant_emails):
+def _reconcile(current_items, relevant_emails, today=None):
     """Pass 2: Ask LLM to reconcile items based on relevant emails."""
-    user_prompt = _build_reconcile_prompt(current_items, relevant_emails)
+    user_prompt = _build_reconcile_prompt(current_items, relevant_emails, today=today)
     content = _chat(RECONCILE_SYSTEM_PROMPT, user_prompt)
     return _parse_actions(content)
 
@@ -147,16 +169,35 @@ def _build_triage_prompt(new_emails):
     return "\n".join(parts)
 
 
-def _build_reconcile_prompt(current_items, relevant_emails):
+def _format_due_date(value):
+    if not value:
+        return "none"
+    # date/datetime from the DB, or an already-formatted string in tests.
+    return value.strftime("%Y-%m-%d") if hasattr(value, "strftime") else str(value)
+
+
+def _build_reconcile_prompt(current_items, relevant_emails, today=None):
     """Build the reconcile prompt with full email bodies for relevant emails only."""
-    parts = []
+    if today is None:
+        today = today_in_timezone()
+    # Accept a datetime for convenience in tests/callers.
+    if isinstance(today, datetime):
+        today = today.date()
+
+    parts = [
+        f"Today's date is {today.isoformat()} ({today.strftime('%A')}), "
+        f"timezone {Config.TIMEZONE}.",
+        "Resolve relative dates in each email against that email's own date.",
+        "",
+    ]
 
     if current_items:
         parts.append("CURRENT TRACKED ITEMS:")
         for item in current_items:
             parts.append(
-                f"[id={item['id']}] {item['title']} | bucket={item['due_bucket']} | "
-                f"source={item.get('source_subject', 'unknown')}"
+                f"[id={item['id']}] {item['title']} | due_date={_format_due_date(item.get('due_date'))} | "
+                f"bucket={item.get('due_bucket', 'other')} | "
+                f"source={item.get('source_subject') or 'unknown'}"
             )
             if item.get("description"):
                 parts.append(f"  desc: {item['description']}")
@@ -175,30 +216,38 @@ def _build_reconcile_prompt(current_items, relevant_emails):
     return "\n".join(parts)
 
 
-def _parse_uid_list(content):
-    """Parse LLM response as a list of UID strings."""
-    content = _strip_code_fences(content)
+def _parse_json_list(content, what):
+    """Parse an LLM response that must be a JSON array.
+
+    Raises LLMResponseError on invalid JSON or a non-list top level, so the
+    caller fails the run and retries the same emails next cycle instead of
+    silently treating a broken response as "nothing to do". A valid []
+    returns [].
+    """
+    content = _strip_code_fences(content or "")
     try:
         result = json.loads(content)
-        if isinstance(result, list):
-            return [str(uid) for uid in result]
-        return []
-    except json.JSONDecodeError:
-        log.warning("Failed to parse triage response: %s", content[:200])
-        return []
+    except json.JSONDecodeError as e:
+        log.error("Failed to parse %s response as JSON: %s | response: %s",
+                  what, e, content[:200])
+        raise LLMResponseError(f"Invalid JSON in {what} response: {e}") from e
+    if not isinstance(result, list):
+        log.error("Expected a JSON array for %s response, got %s: %s",
+                  what, type(result).__name__, content[:200])
+        raise LLMResponseError(
+            f"{what} response is not a JSON array (got {type(result).__name__})"
+        )
+    return result
+
+
+def _parse_uid_list(content):
+    """Parse LLM response as a list of UID strings."""
+    return [str(uid) for uid in _parse_json_list(content, "triage")]
 
 
 def _parse_actions(content):
     """Parse LLM response into a list of action dicts."""
-    content = _strip_code_fences(content)
-    try:
-        actions = json.loads(content)
-        if isinstance(actions, list):
-            return actions
-        return []
-    except json.JSONDecodeError:
-        log.warning("Failed to parse LLM response as JSON: %s", content[:200])
-        return []
+    return _parse_json_list(content, "reconcile")
 
 
 def _strip_code_fences(content):
