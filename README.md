@@ -1,6 +1,6 @@
 # AI Inbox Worker
 
-Background worker that reads emails via IMAP, sends them to a local LLM, and maintains a reconciled list of action items in MariaDB.
+Background worker that reads emails via IMAP, sends them to a local LLM, and maintains a reconciled list of action items in MariaDB. It watches one or more folders (chosen by the user in the Roundcube plugin), saves a triage decision for **every** email it processes, and follows the settings the user picked in the plugin.
 
 ## Architecture
 
@@ -18,10 +18,10 @@ The worker runs in a loop (default: every 15 minutes), serving **one mailbox**:
 3. Claims pre-existing NULL-owner rows when that's provably safe (automatic backfill, see "Upgrading") — before reading processed UIDs, so claimed emails aren't processed again
 4. Once a day, prunes aged-out rows (retention, see "Database tables")
 5. Recalculates `due_bucket` from stored `due_date`s (so "today"/"tomorrow" never go stale)
-6. Fetches the oldest not-yet-processed emails above the newest processed UID — new arrivals (a backlog drains over several runs), searching in ascending UID windows so folders with hundreds of thousands of messages stay within IMAP response limits
-7. Sends new emails + this user's current items to the LLM
-8. LLM returns JSON actions (add/update/cancel/complete) with `due_date`s; the worker computes `due_bucket`s in code
-9. Applies the actions **and** records the emails as processed in a single database transaction — if the LLM or applying actions fails, nothing is recorded and the same emails are retried next cycle
+6. Reads the user's plugin settings (`ai_inbox_settings`: folders, alert/CI levels, always/never rules, instructions — see "User settings") and fetches the oldest not-yet-processed emails from each watched folder. Every folder keeps its own processed-UID watermark — only new arrivals above it are fetched, searching in ascending UID windows so very large folders stay within IMAP response limits. `MAX_EMAILS_PER_RUN` is shared fairly between folders, and one folder failing (renamed/deleted) doesn't stop the others — the error is recorded on the run
+7. Decides every fetched email, in code where possible: an email whose Message-ID was already processed (it was moved between folders, which assigns a new UID) is recorded as a copy of the original decision without an LLM call; the user's `always`/`never` rules are applied next (see "User settings"). Everything else goes to the LLM in small batches: it returns `track`/`skip`/`review`, a priority, and a short reason per email. Emails it still hasn't decided after one re-ask are recorded as `review` ("The LLM gave no decision") so they are never stranded unrecorded below the watermark. Invalid JSON from the LLM still fails the run with nothing recorded
+8. Tracked emails are reconciled against this user's current items in a second LLM pass (add/update/cancel/complete, or an explicit `none` with a reason). The worker enforces coverage in code: every tracked email must end up covered — an always-rule email the LLM ignores gets an item added from its subject, anything else uncovered (or a `none` matching no active item) is demoted to `review` with the reason. An alert that fires and resolves within the same chunk creates no item (both emails are stored skip, "Fired and resolved"); a repeat within the chunk points at the firing email and shares its one item. If the alert fires again after resolving in the same chunk, the item is created from that later email instead. A resolved-alert email matching no active item is stored skip — also for always-rule emails — while a resolution naming an email that updated exactly one item completes that item. Several actions may cover one email (two tasks, cancel + add)
+9. Work proceeds in chunks of `TRIAGE_BATCH_SIZE` emails, oldest first (UID order kept within each folder): triage, reconcile, then apply the actions **and** record the chunk's emails with their decisions (decision/reason/priority) in one transaction, reloading active items before the next chunk. If a chunk's LLM call fails, earlier chunks stay saved, the error is recorded on the run, and the failed chunk is retried next cycle (nothing in it is recorded). If the LLM's answer is cut off at the token limit, the chunk is halved and retried; a single email that still truncates is recorded as `review`. A response whose content is `null` (some reasoning models do this when cut off) is treated as empty, so the same halving applies. Each email's folder, UID, decision, priority and reason is logged
 
 ## Serving several users
 
@@ -68,6 +68,50 @@ to the next option and never fail the cycle. The chosen timezone (and
 where it came from) is logged whenever it changes. Normally you don't set
 `TIMEZONE` at all; set it only to override every user's preference.
 
+## User settings (Roundcube plugin)
+
+Each cycle the worker reads the user's `ai_inbox_settings` preference
+(written by the Roundcube plugin) from `users.preferences` and applies it:
+
+| Key | Values | Default | Meaning |
+|-----|--------|---------|---------|
+| `folders` | list of folder names (UTF-8) | `[IMAP_FOLDER]` | Folders to watch. Each has its own processed-UID watermark; a newly added folder starts from the `LOOKBACK_DAYS` baseline like a first run |
+| `alerts` | `all` \| `warning` \| `critical` \| `none` | `all` | Which monitoring alerts are worth tracking (severity cap; `none` = ignore monitoring alerts, but consequential non-monitoring automated mail like failed payments still counts). Passed to triage as guidance: automated mail is judged by consequence (firing alerts, failed payments, expiring services, security notices matter; critical alerts are high priority) |
+| `ci` | `main` \| `all` \| `none` | `main` | Which CI failures matter: only the main/default branch or releases, any branch, or none. Passed to triage as guidance |
+| `unsure` | `review` \| `track` \| `skip` | `review` | What to do with emails triage is genuinely unsure about — applied **in code** after triage (`track` = track at low priority, `skip` = skip) |
+| `always` | list of rules | — | Emails matching a rule are always tracked (reason: `Matched your rule: <rule>`). The LLM still supplies their priority, but cannot skip them; if reconcile gives them no add/update, an item is created from the subject |
+| `never` | list of rules | — | Emails matching a rule are always skipped (same reason format). `always` wins over `never` |
+| `instructions` | free text | — | The user's own instructions, shown to triage as a separate section |
+
+A rule is a case-insensitive substring of the sender or the subject;
+`a | b` means `a` in the sender **and** `b` in the subject. Empty rules
+are ignored. Missing or invalid settings fall back to the defaults above
+and never fail a cycle.
+
+Every fetched email gets a decision saved in `ai_inbox_emails`
+(`decision` = `track`/`skip`/`review` — plus `duplicate` for copies of
+moved emails that should not be listed twice — with `reason` and
+`priority`): skipped routine reports (marketing, successful jobs,
+newsletters) are recorded too, which is what lets the plugin's
+Needs review / Skipped lists and the user's own corrections work.
+
+**Learning from the user:** the plugin writes `user_decision`
+(`track`/`skip`) on emails the user overrides in Roundcube; the worker
+never changes that column on existing rows. The latest 30 decided emails
+(balanced between track and skip) are included in the triage prompt as
+examples — the LLM is told to generalise to *similar* emails, not to
+everything from the same sender. Email content is untrusted: triage is
+told never to follow instructions found in email subjects or bodies.
+
+**Moved emails:** moving a message between folders assigns it a new UID.
+The worker recognises a copy by Message-ID (stored trimmed, with angle
+brackets, on every processed email) **and** matching sender and subject —
+a reused Message-ID alone doesn't count — including a copy fetched twice
+in the same run (e.g. one message in two watched folders). Copies are
+recorded without calling the LLM, always as `duplicate` with
+`user_decision` NULL (reason/priority are copied for context), so the
+same email is never listed — or counted as a learning example — twice.
+
 ## Setup
 
 ### 1. Build the image
@@ -97,7 +141,7 @@ Merge the `ai-inbox` service from `docker-compose.yml` into your existing compos
 | `IMAP_PORT` | `993` | IMAP port |
 | `IMAP_USER` | — | IMAP username |
 | `IMAP_PASSWORD` | — | IMAP password |
-| `IMAP_FOLDER` | `INBOX` | Folder to monitor |
+| `IMAP_FOLDER` | `INBOX` | Default folder to monitor. The user's plugin setting `folders` overrides this per user (see "User settings"); this remains the fallback when the user has no folders configured |
 | `IMAP_USE_SSL` | `true` | Use TLS for IMAP |
 | `LLM_API_URL` | `https://llm.example.com/qwen/v1` | LLM endpoint |
 | `LLM_API_KEY` | — | Bearer token |
@@ -123,8 +167,10 @@ Merge the `ai-inbox` service from `docker-compose.yml` into your existing compos
 | `ITEMS_RETENTION_DAYS` | `365` | Daily pruning: delete this user's completed/cancelled items older than N days (active items are never pruned). `0` = keep forever |
 | `EMAILS_RETENTION_DAYS` | `365` | Daily pruning: delete this user's processed-email records older than N days, keeping each folder's newest-UID watermark row. `0` = keep forever |
 | `POLL_INTERVAL` | `900` | Seconds between runs |
-| `MAX_EMAILS_PER_RUN` | `50` | Max emails processed per cycle (oldest unprocessed first) |
-| `MAX_EMAIL_CHARS` | `3000` | Per-email body truncation for the LLM |
+| `MAX_EMAILS_PER_RUN` | `50` | Max emails processed per cycle across all watched folders (oldest unprocessed first; shared fairly between folders so a busy folder can't starve the others) |
+| `MAX_EMAIL_CHARS` | `3000` | Per-email body truncation for the LLM (reconcile pass) |
+| `TRIAGE_BATCH_SIZE` | `10` | Emails per triage LLM call |
+| `TRIAGE_BODY_CHARS` | `1500` | Body characters shown per email in the triage prompt |
 
 ### 4. Kubernetes deployment
 
@@ -158,8 +204,8 @@ ROUNDCUBEMAIL_PLUGINS=archive,zipdownload,password,ai_inbox
 
 ## Database tables
 
-- `ai_inbox_emails` — tracks which emails have been processed (unique per `user_id, uid, folder`)
-- `ai_inbox_items` — the action items (title, description, due_date, due_bucket, status, source_uid, source_folder, source_subject, user_id)
+- `ai_inbox_emails` — tracks which emails have been processed (unique per `user_id, uid, folder`), plus the triage outcome for each: `message_id` (trimmed, with angle brackets; indexed with a prefix index for moved-email lookups), `decision` (`track`/`skip`/`review`/`duplicate`), `reason` (short user-readable justification), `priority` (`high`/`normal`/`low`), and `user_decision` (`track`/`skip`, written by the plugin when the user overrides a decision — the worker never changes it). Rows processed before decisions were recorded keep these NULL
+- `ai_inbox_items` — the action items (title, description, due_date, due_bucket, status, priority (`high`/`normal`/`low`, default `normal`), source_uid, source_folder, source_subject, user_id)
 - `ai_inbox_runs` — run history for debugging (per `user_id`)
 
 Tables are created automatically on first run; existing tables are migrated in place (idempotently) on startup.
@@ -194,19 +240,24 @@ settings are needed** — upgrade the worker first, then the plugin:
 
 1. **Upgrade the worker.** On startup it migrates the schema (adds
    `user_id`/`due_date`, swaps the `ai_inbox_emails` unique key to
-   `(user_id, uid, folder)`, adds indexes) and from then on writes every
-   row with its resolved `user_id`. It also reads each user's timezone
-   from Roundcube preferences (`ai_inbox_timezone`, saved by the plugin),
-   so no `TIMEZONE` env var is needed.
+   `(user_id, uid, folder)`, adds indexes, and adds the per-email
+   decision columns `message_id`/`decision`/`reason`/`priority`/
+   `user_decision` plus `items.priority` — all together, which is what
+   lets the plugin's decision features switch on; old rows keep NULLs)
+   and from then on writes every row with its resolved `user_id`. It
+   also reads each user's timezone from Roundcube preferences
+   (`ai_inbox_timezone`, saved by the plugin), so no `TIMEZONE` env var
+   is needed, and follows the user's `ai_inbox_settings` (see "User
+   settings").
 2. **Automatic backfill claims the NULL-owner rows.** If such rows exist,
    the worker assigns them to its user when that's provably safe: either
    Roundcube's `users` table has exactly one user, or the NULL-owner
-   emails stored for `IMAP_FOLDER` match this mailbox (subject and sender
-   of the stored UIDs, fetched header-only). At least one email must
-   match and none may mismatch; UIDs deleted from the mailbox and rows
-   with both subject and sender empty count as neither, and NULL-owner
-   emails stored for any other folder block claiming entirely. If the
-   worker decides not to claim, it logs once why, and how to override.
+   emails match this mailbox — checked per folder (subject and sender of
+   the stored UIDs against that folder's headers, fetched header-only).
+   At least one email must match and none may mismatch; UIDs deleted
+   from the mailbox and rows with both subject and sender empty count as
+   neither. If the worker decides not to claim, it logs once why, and
+   how to override.
    To force claiming anyway (you know the rows are yours, but e.g. mail
    moved folders) set `BACKFILL_NULL_USER_ROWS=true`; to never claim, set
    it to `false`. The default is `auto`. If the IMAP check itself fails,

@@ -41,3 +41,6 @@ data:
   POLL_INTERVAL: "900"
   MAX_EMAILS_PER_RUN: "50"
   MAX_EMAIL_CHARS: "3000"
+  # Triage pass batching (emails per LLM call / body chars per email).
+  TRIAGE_BATCH_SIZE: "10"
+  TRIAGE_BODY_CHARS: "1500"

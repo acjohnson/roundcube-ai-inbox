@@ -1,7 +1,9 @@
 -- AI Inbox schema for MariaDB/MySQL
 -- Applied automatically by the worker on startup (db.init_db), which also
 -- migrates pre-existing tables in place (adds user_id/due_date/source_folder,
--- swaps the ai_inbox_emails unique key to (user_id, uid, folder), adds indexes).
+-- the per-email decision columns message_id/decision/reason/priority/
+-- user_decision and items.priority, swaps the ai_inbox_emails unique key
+-- to (user_id, uid, folder), adds indexes).
 -- This file mirrors db.init_db()'s CREATE TABLE statements for a fresh
 -- install / manual reference. CREATE TABLE IF NOT EXISTS alone does not
 -- migrate an existing table -- running the worker does.
@@ -15,7 +17,13 @@ CREATE TABLE IF NOT EXISTS ai_inbox_emails (
     sender TEXT,
     date DATETIME,
     processed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY uq_user_uid_folder (user_id, uid, folder)
+    message_id VARCHAR(998) NULL,
+    decision VARCHAR(20) NULL,
+    reason TEXT NULL,
+    priority VARCHAR(10) NULL,
+    user_decision VARCHAR(10) NULL,
+    UNIQUE KEY uq_user_uid_folder (user_id, uid, folder),
+    KEY idx_user_message_id (user_id, message_id(191))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ai_inbox_items (
@@ -29,6 +37,7 @@ CREATE TABLE IF NOT EXISTS ai_inbox_items (
     source_uid VARCHAR(255),
     source_folder VARCHAR(255) DEFAULT 'INBOX',
     source_subject TEXT,
+    priority VARCHAR(10) NOT NULL DEFAULT 'normal',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     KEY idx_user_status (user_id, status)

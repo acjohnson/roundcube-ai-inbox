@@ -677,7 +677,11 @@ def _patch_worker_common(clean_db, monkeypatch, fetch_impl, backfill="false"):
     monkeypatch.setattr(worker, "today_in_timezone", lambda tz=None: TODAY)
     monkeypatch.setattr(worker.imap_client, "get_lookback_date",
                         lambda tz_name=None: datetime(2026, 1, 8, tzinfo=timezone.utc))
-    monkeypatch.setattr(worker.imap_client, "fetch_new_emails", fetch_impl)
+
+    def fetch(since, exclude_uids=None, folder=None, limit=None):
+        return fetch_impl(since, exclude_uids=exclude_uids)
+
+    monkeypatch.setattr(worker.imap_client, "fetch_new_emails", fetch)
     return alice
 
 
@@ -688,14 +692,20 @@ def test_worker_retries_emails_after_llm_outage(clean_db, monkeypatch):
         exclude = {str(u) for u in (exclude_uids or set())}
         return [] if "100" in exclude else [_email(100)]
 
-    def fake_llm(items, emails, today=None, timezone_name=None):
+    def fake_triage(emails, **kwargs):
         if state["fail"]:
             raise RuntimeError("LLM outage")
-        return [{"op": "add", "title": "Task", "due_date": TOMORROW.isoformat(),
-                 "source_uid": "100"}]
+        return {(e.get("folder") or "INBOX", str(e["uid"])): {
+            "decision": "track", "priority": "normal", "reason": "Task"}
+            for e in emails}
+
+    def fake_reconcile(tracked, items, today=None, timezone_name=None):
+        return ([{"op": "add", "title": "Task", "due_date": TOMORROW.isoformat(),
+                  "source_uid": "100"}], set())
 
     alice = _patch_worker_common(clean_db, monkeypatch, fetch)
-    monkeypatch.setattr(worker.llm_client, "call_llm", fake_llm)
+    monkeypatch.setattr(worker.llm_client, "triage_emails", fake_triage)
+    monkeypatch.setattr(worker.llm_client, "reconcile_actions", fake_reconcile)
 
     worker.run_once()
     assert db_module.get_processed_uids(alice, "INBOX") == set()
@@ -719,14 +729,15 @@ def test_worker_retries_emails_after_invalid_llm_json(clean_db, monkeypatch):
     alice = _patch_worker_common(clean_db, monkeypatch, fetch)
     mode = {"bad": True}
 
-    def fake_chat(system_prompt, user_prompt):
+    def fake_post(system_prompt, user_prompt):
         if mode["bad"]:
-            return "definitely not json"
+            return "definitely not json", "stop"
         if "triage assistant" in system_prompt:
-            return '["100"]'
-        return '[{"op": "add", "title": "Task", "due_date": null, "source_uid": "100"}]'
+            return ('[{"folder": "INBOX", "uid": "100", "decision": "track", '
+                    '"priority": "normal", "reason": "Task"}]'), "stop"
+        return '[{"op": "add", "title": "Task", "due_date": null, "source_uid": "100"}]', "stop"
 
-    monkeypatch.setattr(llm_client, "_chat", fake_chat)
+    monkeypatch.setattr(llm_client, "_llm_post", fake_post)
 
     worker.run_once()
     assert db_module.get_processed_uids(alice, "INBOX") == set()
@@ -791,7 +802,7 @@ def test_backlog_larger_than_max_drains_over_runs(clean_db, monkeypatch, fake_im
     monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice@example.com")
     monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 2)
     monkeypatch.setattr(worker, "today_in_timezone", lambda tz=None: TODAY)
-    monkeypatch.setattr(llm_client, "_chat", lambda system, user: "[]")
+    monkeypatch.setattr(llm_client, "_llm_post", lambda system, user: ("[]", "stop"))
 
     fake_imap.reset([1, 2, 3, 4, 5])
     # Baseline established (UID 1 processed in an earlier run); a SINCE
@@ -1035,7 +1046,7 @@ def _setup_auto_worker(clean_db, monkeypatch, *, second_user=True, header_map=No
         clean_db.seed_user("bob@example.com")
     header_calls = []
 
-    def fake_headers(uids, batch_size=100):
+    def fake_headers(uids, batch_size=100, folder=None):
         header_calls.append(list(uids))
         if header_error:
             raise header_error
@@ -1121,7 +1132,11 @@ def test_auto_backfill_mismatch_and_mixed_claim_nothing(clean_db, monkeypatch):
         "SELECT COUNT(*) AS c FROM ai_inbox_emails WHERE user_id=%s", (alice,))[0]["c"] == 0
 
 
-def test_auto_backfill_other_folder_blocks_claim(clean_db, monkeypatch):
+def test_auto_backfill_each_folder_checked_against_its_own_folder(clean_db, monkeypatch):
+    """NULL rows in several folders are each verified against this
+    mailbox's headers for that folder. The Archive row's UID is gone
+    from the mailbox (counts as neither), the INBOX row matches, and
+    nothing mismatches -- so the claim goes ahead."""
     alice, header_calls = _setup_auto_worker(
         clean_db, monkeypatch,
         header_map={"100": {"subject": "Subject 100", "sender": "Sender <s@example.com>"}})
@@ -1130,8 +1145,10 @@ def test_auto_backfill_other_folder_blocks_claim(clean_db, monkeypatch):
 
     worker.run_once()
 
-    assert _null_count(clean_db) == 2
-    assert header_calls == []  # folder check first: no IMAP fetch at all
+    assert _null_count(clean_db) == 0
+    # Both folders were checked (Archive first, sorted): each folder's
+    # comparable UIDs fetched for that folder.
+    assert header_calls == [["200"], ["100"]]
     assert alice
 
 
@@ -1256,3 +1273,272 @@ def test_prune_emails_keeps_watermark_and_recent(clean_db):
         ("50", "Archive"), ("200", "INBOX"), ("300", "INBOX")]
     assert clean_db.query(
         "SELECT COUNT(*) AS c FROM ai_inbox_emails WHERE user_id IS NULL")[0]["c"] == 1
+
+
+# --------------------------------------------------------------------------
+# Decision columns: migration, recording, lookups
+# --------------------------------------------------------------------------
+
+def test_migration_adds_decision_columns_together_on_existing_db(clean_db):
+    """An existing (pre-decisions) database gains ALL decision columns in
+    one init_db -- the plugin feature-detects them as a group. Old rows
+    keep NULL decisions; legacy items get priority 'normal'."""
+    _drop_ai_tables(clean_db)
+    for stmt in OLD_INIT_DB_SCHEMA:
+        clean_db.execute(stmt)
+    clean_db.execute(
+        "INSERT INTO ai_inbox_items (title, due_bucket, status) "
+        "VALUES ('Legacy', 'today', 'active')")
+    clean_db.execute(
+        "INSERT INTO ai_inbox_emails (uid, folder, subject) "
+        "VALUES ('42', 'INBOX', 'Old')")
+
+    db_module.init_db()
+    db_module.init_db()  # idempotent
+
+    cols = {
+        r["COLUMN_NAME"]: r for r in clean_db.query(
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT "
+            "FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ai_inbox_emails'")
+    }
+    for name in ("message_id", "decision", "reason", "priority", "user_decision"):
+        assert name in cols, name
+        assert cols[name]["IS_NULLABLE"] == "YES"
+    assert cols["message_id"]["COLUMN_TYPE"] == "varchar(998)"
+    assert cols["decision"]["COLUMN_TYPE"] == "varchar(20)"
+    assert cols["priority"]["COLUMN_TYPE"] == "varchar(10)"
+    assert cols["user_decision"]["COLUMN_TYPE"] == "varchar(10)"
+
+    item_cols = {
+        r["COLUMN_NAME"]: r for r in clean_db.query(
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT "
+            "FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ai_inbox_items'")
+    }
+    assert item_cols["priority"]["COLUMN_TYPE"] == "varchar(10)"
+    assert item_cols["priority"]["IS_NULLABLE"] == "NO"
+    assert "normal" in str(item_cols["priority"]["COLUMN_DEFAULT"])
+
+    # The Message-ID lookup rides a prefix index (full 998 chars of
+    # utf8mb4 cannot be indexed).
+    idx_rows = clean_db.query(
+        "SELECT COLUMN_NAME, SUB_PART FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ai_inbox_emails' "
+        "AND INDEX_NAME = 'idx_user_message_id' ORDER BY SEQ_IN_INDEX")
+    assert [(r["COLUMN_NAME"], r["SUB_PART"]) for r in idx_rows] == [
+        ("user_id", None), ("message_id", 191)]
+
+    # Old rows: decisions stay NULL, legacy item defaults to normal.
+    old_email = clean_db.query("SELECT * FROM ai_inbox_emails")[0]
+    for name in ("message_id", "decision", "reason", "priority", "user_decision"):
+        assert old_email[name] is None
+    legacy = clean_db.query("SELECT * FROM ai_inbox_items")[0]
+    assert legacy["priority"] == "normal"
+
+
+def _decision_email(uid, folder, decision="track", priority="normal",
+                    reason="Because", message_id=None, user_decision=None,
+                    subject="Subject"):
+    email = _email(uid, subject)
+    email.update({
+        "folder": folder, "decision": decision, "priority": priority,
+        "reason": reason, "message_id": message_id,
+        "user_decision": user_decision,
+    })
+    return email
+
+
+def test_decisions_recorded_per_folder_and_user_decision_never_overwritten(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    emails = [
+        _decision_email(5, "INBOX", message_id="<m1@x>", user_decision=None),
+        _decision_email(5, "Alert", decision="duplicate",
+                        message_id="<m1@x>", user_decision=None),
+    ]
+    db_module.apply_actions_and_record_emails(
+        [], emails, alice, Config.IMAP_FOLDER, today=TODAY)
+
+    rows = clean_db.query(
+        "SELECT folder, decision, reason, priority, message_id, user_decision "
+        "FROM ai_inbox_emails WHERE user_id=%s ORDER BY folder", (alice,))
+    assert [(r["folder"], r["decision"], r["message_id"]) for r in rows] == [
+        ("Alert", "duplicate", "<m1@x>"), ("INBOX", "track", "<m1@x>")]
+    assert rows[1]["reason"] == "Because"
+    assert rows[1]["priority"] == "normal"
+
+    # The plugin writes user_decision; a later worker re-record of the
+    # same (folder, uid) must not change it (INSERT IGNORE wholesale).
+    clean_db.execute(
+        "UPDATE ai_inbox_emails SET user_decision='skip' "
+        "WHERE user_id=%s AND folder='INBOX'", (alice,))
+    db_module.apply_actions_and_record_emails(
+        [], [_decision_email(5, "INBOX", user_decision="track")],
+        alice, Config.IMAP_FOLDER, today=TODAY)
+    assert clean_db.query(
+        "SELECT user_decision FROM ai_inbox_emails "
+        "WHERE user_id=%s AND folder='INBOX'", (alice,))[0]["user_decision"] == "skip"
+
+
+def test_get_email_by_message_id_scoped_trimmed_and_latest(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+    db_module.apply_actions_and_record_emails(
+        [], [_decision_email(5, "INBOX", message_id="<dup@x>")],
+        alice, Config.IMAP_FOLDER, today=TODAY)
+    db_module.apply_actions_and_record_emails(
+        [], [_decision_email(9, "Alert", decision="skip", message_id="<dup@x>")],
+        alice, Config.IMAP_FOLDER, today=TODAY)
+    db_module.apply_actions_and_record_emails(
+        [], [_decision_email(5, "INBOX", message_id="<dup@x>")],
+        bob, Config.IMAP_FOLDER, today=TODAY)
+
+    found = db_module.get_email_by_message_id(alice, "  <dup@x>  ")
+    assert found is not None
+    # Most recently processed row for THIS user wins.
+    assert (found["folder"], found["uid"], found["decision"]) == \
+        ("Alert", "9", "skip")
+    # Another user's identical Message-ID is invisible.
+    assert db_module.get_email_by_message_id(bob, "<dup@x>")["folder"] == "INBOX"
+    assert db_module.get_email_by_message_id(alice, "<absent@x>") is None
+    assert db_module.get_email_by_message_id(alice, "") is None
+    assert db_module.get_email_by_message_id(alice, None) is None
+
+
+def test_decided_examples_balanced_and_latest_first(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    bob = clean_db.seed_user("bob@example.com")
+    # 20 user-tracked, 5 user-skipped for alice; bob's row must not leak;
+    # alice's undecided (NULL user_decision) row is excluded.
+    for i in range(20):
+        clean_db.execute(
+            "INSERT INTO ai_inbox_emails (user_id, uid, folder, sender, "
+            "subject, user_decision, processed_at) VALUES "
+            "(%s,%s,'INBOX',%s,%s,'track',NOW() - INTERVAL %s DAY)",
+            (alice, str(100 + i), f"track@{i}.x", f"T{i}", i))
+    for i in range(5):
+        clean_db.execute(
+            "INSERT INTO ai_inbox_emails (user_id, uid, folder, sender, "
+            "subject, user_decision, processed_at) VALUES "
+            "(%s,%s,'INBOX',%s,%s,'skip',NOW() - INTERVAL %s DAY)",
+            (alice, str(200 + i), f"skip@{i}.x", f"S{i}", i))
+    clean_db.execute(
+        "INSERT INTO ai_inbox_emails (user_id, uid, folder, sender, subject, "
+        "user_decision) VALUES (%s,'300','INBOX','b@x','Bob track','track')",
+        (bob,))
+    clean_db.execute(
+        "INSERT INTO ai_inbox_emails (user_id, uid, folder, sender, subject, "
+        "user_decision) VALUES (%s,'400','INBOX','a@x','No verdict',NULL)",
+        (alice,))
+
+    examples = db_module.get_decided_email_examples(alice)
+    decisions = [e["decision"] for e in examples]
+    # Balanced 15 track + 5 skip, then topped up from the track side
+    # with the remaining older tracks: all 25 decided rows, capped at 30.
+    assert decisions.count("skip") == 5
+    assert decisions.count("track") == 20
+    assert len(examples) == 25
+    assert all(set(e) == {"sender", "subject", "decision"} for e in examples)
+    # Latest first within each decision group.
+    track_subjects = [e["subject"] for e in examples if e["decision"] == "track"]
+    assert track_subjects[0] == "T0"
+    assert [e["subject"] for e in examples if e["decision"] == "skip"] == \
+        ["S0", "S1", "S2", "S3", "S4"]
+    assert db_module.get_decided_email_examples(alice, limit=0) == []
+
+
+def test_add_and_update_set_priority_with_validation(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    email = _decision_email(5, "INBOX")
+    counts = db_module.apply_actions_and_record_emails(
+        [{"op": "add", "title": "Urgent thing", "priority": "high",
+          "source_folder": "INBOX", "source_uid": "5"},
+         {"op": "add", "title": "Mystery priority", "priority": "urgent"}],
+        [email], alice, Config.IMAP_FOLDER,
+        valid_item_ids=set(), batch_uids={("INBOX", "5")}, today=TODAY)
+    assert counts["added"] == 2
+    items = {i["title"]: i for i in db_module.get_active_items(alice)}
+    assert items["Urgent thing"]["priority"] == "high"
+    assert items["Mystery priority"]["priority"] == "normal"  # invalid -> default
+
+    counts = db_module.apply_actions_and_record_emails(
+        [{"op": "update", "item_id": items["Urgent thing"]["id"],
+          "priority": "low"}],
+        [], alice, Config.IMAP_FOLDER,
+        valid_item_ids={items["Urgent thing"]["id"]}, today=TODAY)
+    assert counts["updated"] == 1
+    item = [i for i in db_module.get_active_items(alice)
+            if i["title"] == "Urgent thing"][0]
+    assert item["priority"] == "low"
+
+
+def test_add_for_plugin_inserted_item_updates_instead_of_duplicating(clean_db):
+    """The plugin can insert items itself; an add for the same email
+    (folder, uid) updates that item rather than creating a second."""
+    alice = clean_db.seed_user("alice@example.com")
+    plugin_item = clean_db.add_item_raw(
+        alice, "Plugin's item", source_uid="5", source_folder="INBOX",
+        source_subject="Original subject")
+
+    counts = db_module.apply_actions_and_record_emails(
+        [{"op": "add", "title": "Worker's richer title",
+          "description": "details", "priority": "high",
+          "source_folder": "INBOX", "source_uid": "5"}],
+        [_decision_email(5, "INBOX")], alice, Config.IMAP_FOLDER,
+        valid_item_ids={plugin_item}, batch_uids={("INBOX", "5")}, today=TODAY)
+
+    assert counts == {"added": 0, "updated": 1, "cancelled": 0, "completed": 0}
+    items = db_module.get_active_items(alice)
+    assert len(items) == 1
+    assert items[0]["id"] == plugin_item
+    assert items[0]["title"] == "Worker's richer title"
+    assert items[0]["priority"] == "high"
+
+
+def test_none_op_applies_as_noop(clean_db):
+    alice = clean_db.seed_user("alice@example.com")
+    counts = db_module.apply_actions_and_record_emails(
+        [{"op": "none", "source_folder": "INBOX", "source_uid": "5",
+          "reason": "Already tracked"}],
+        [_decision_email(5, "INBOX")], alice, Config.IMAP_FOLDER, today=TODAY)
+    assert counts == {"added": 0, "updated": 0, "cancelled": 0, "completed": 0}
+    assert db_module.get_active_items(alice) == []
+
+
+def test_two_adds_for_one_email_create_two_items(clean_db):
+    """Several adds for one email are all kept: the second add must not
+    overwrite the item the first add just created in this batch."""
+    alice = clean_db.seed_user("alice@example.com")
+    counts = db_module.apply_actions_and_record_emails(
+        [{"op": "add", "title": "First task",
+          "source_folder": "INBOX", "source_uid": "5"},
+         {"op": "add", "title": "Second task",
+          "source_folder": "INBOX", "source_uid": "5"}],
+        [_decision_email(5, "INBOX")], alice, Config.IMAP_FOLDER, today=TODAY)
+
+    assert counts["added"] == 2 and counts["updated"] == 0
+    assert [i["title"] for i in db_module.get_active_items(alice)] == [
+        "First task", "Second task"]
+
+
+def test_plugin_item_matched_once_second_add_creates_new_item(clean_db):
+    """The add->update conversion matches items that existed before the
+    batch, each at most once: with a plugin-inserted item present, the
+    first add updates it and the second add creates its own item."""
+    alice = clean_db.seed_user("alice@example.com")
+    plugin_item = clean_db.add_item_raw(
+        alice, "Plugin's item", source_uid="5", source_folder="INBOX")
+
+    counts = db_module.apply_actions_and_record_emails(
+        [{"op": "add", "title": "Worker title A",
+          "source_folder": "INBOX", "source_uid": "5"},
+         {"op": "add", "title": "Worker title B",
+          "source_folder": "INBOX", "source_uid": "5"}],
+        [_decision_email(5, "INBOX")], alice, Config.IMAP_FOLDER,
+        valid_item_ids={plugin_item}, today=TODAY)
+
+    assert counts["added"] == 1 and counts["updated"] == 1
+    items = {i["id"]: i["title"] for i in db_module.get_active_items(alice)}
+    assert items[plugin_item] == "Worker title A"  # pre-existing item updated
+    assert "Worker title B" in items.values()      # second add inserted
+    assert len(items) == 2

@@ -187,17 +187,19 @@ def clean_db(mariadb_available, monkeypatch):
     )
 
 
-def make_raw_email(uid, subject=None, body=None):
+def make_raw_email(uid, subject=None, body=None, message_id=None, sender=None):
     subject = subject if subject is not None else f"Email {uid}"
     body = body if body is not None else f"Body of email {uid}"
-    return (
-        f"Subject: {subject}\r\n"
-        "From: Sender <sender@example.com>\r\n"
-        "Date: Mon, 05 Jan 2026 10:00:00 +0000\r\n"
-        "Content-Type: text/plain; charset=utf-8\r\n"
-        "\r\n"
-        f"{body}\r\n"
-    ).encode("utf-8")
+    sender = sender if sender is not None else "Sender <sender@example.com>"
+    headers = [
+        f"Subject: {subject}",
+        f"From: {sender}",
+        "Date: Mon, 05 Jan 2026 10:00:00 +0000",
+    ]
+    if message_id is not None:
+        headers.append(f"Message-ID: {message_id}")
+    headers.append("Content-Type: text/plain; charset=utf-8")
+    return ("\r\n".join(headers) + "\r\n\r\n" + f"{body}\r\n").encode("utf-8")
 
 
 class FakeIMAPClient:

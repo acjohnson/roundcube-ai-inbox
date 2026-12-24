@@ -19,12 +19,13 @@ if getattr(imaplib, "_MAXLINE", 0) < 16_000_000:
     imaplib._MAXLINE = 16_000_000
 
 
-def connect():
+def connect(folder=None):
+    """Connect and select ``folder`` readonly (default: IMAP_FOLDER)."""
     client = imapclient.IMAPClient(
         Config.IMAP_HOST, Config.IMAP_PORT, ssl=Config.IMAP_USE_SSL
     )
     client.login(Config.IMAP_USER, Config.IMAP_PASSWORD)
-    client.select_folder(Config.IMAP_FOLDER, readonly=True)
+    client.select_folder(folder or Config.IMAP_FOLDER, readonly=True)
     return client
 
 
@@ -47,11 +48,11 @@ def _sorted_uids(uids):
         return sorted(uids, key=lambda u: str(u))
 
 
-def _folder_uidnext(client):
-    """UIDNEXT of the selected folder (first UID never yet assigned), or
+def _folder_uidnext(client, folder=None):
+    """UIDNEXT of ``folder`` (first UID never yet assigned), or
     0 when the server will not report it."""
     try:
-        status = client.folder_status(Config.IMAP_FOLDER, ["UIDNEXT"])
+        status = client.folder_status(folder or Config.IMAP_FOLDER, ["UIDNEXT"])
     except Exception:
         log.warning("Could not read folder UIDNEXT", exc_info=True)
         return 0
@@ -67,7 +68,7 @@ def _folder_uidnext(client):
     return 0
 
 
-def _oldest_eligible_uids_windowed(client, eligible, watermark_uid, limit):
+def _oldest_eligible_uids_windowed(client, eligible, watermark_uid, limit, folder=None):
     """Oldest eligible UIDs via ascending UID-window searches.
 
     Windows run from just above the watermark UID (the newest processed
@@ -82,7 +83,7 @@ def _oldest_eligible_uids_windowed(client, eligible, watermark_uid, limit):
     Returns the UID list (possibly empty), or None when UIDNEXT is
     unavailable and the caller should fall back to SEARCH ALL.
     """
-    uidnext = _folder_uidnext(client)
+    uidnext = _folder_uidnext(client, folder)
     if not uidnext:
         return None
     found = []
@@ -98,8 +99,9 @@ def _oldest_eligible_uids_windowed(client, eligible, watermark_uid, limit):
     return found
 
 
-def fetch_new_emails(since_date, exclude_uids=None):
-    """Fetch up to MAX_EMAILS_PER_RUN oldest not-yet-processed emails.
+def fetch_new_emails(since_date, exclude_uids=None, folder=None, limit=None):
+    """Fetch up to ``limit`` (default MAX_EMAILS_PER_RUN) oldest
+    not-yet-processed emails from ``folder`` (default IMAP_FOLDER).
 
     Processed UIDs (``exclude_uids``, compared as strings) are filtered out
     FIRST, then the oldest remaining UIDs are taken. Taking the newest N
@@ -124,8 +126,16 @@ def fetch_new_emails(since_date, exclude_uids=None):
     small even in folders with hundreds of thousands of messages, where
     one SEARCH ALL line would exceed imaplib's limits.
     Returns list of email dicts in ascending UID (oldest-first) order.
+    Each dict is stamped with ``folder`` and its ``message_id``:
+    UIDs are only unique within a folder, and the Message-ID lets the
+    worker recognise an email that was moved between folders.
+
+    ``folder`` defaults to IMAP_FOLDER; ``limit`` defaults to
+    MAX_EMAILS_PER_RUN (the worker passes a per-folder fair share of
+    that budget when watching several folders).
     """
-    client = connect()
+    folder = folder or Config.IMAP_FOLDER
+    client = connect(folder)
     try:
         exclude = {str(uid) for uid in (exclude_uids or set())}
         exclude_ints = [n for n in (_uid_as_int(u) for u in exclude) if n is not None]
@@ -141,13 +151,14 @@ def fetch_new_emails(since_date, exclude_uids=None):
                 return uid_int is None or uid_int > watermark_uid
             return True
 
-        limit = Config.MAX_EMAILS_PER_RUN
+        if limit is None or limit < 0:
+            limit = Config.MAX_EMAILS_PER_RUN
         if watermark_uid is not None or since_date is None:
             # Post-baseline: ascending UID windows from above the
             # watermark to UIDNEXT, stopping at the limit (see
             # _oldest_eligible_uids_windowed). SEARCH ALL would return
             # every UID on one line -- fatal in very large folders.
-            uids = _oldest_eligible_uids_windowed(client, _eligible, watermark_uid, limit)
+            uids = _oldest_eligible_uids_windowed(client, _eligible, watermark_uid, limit, folder)
             if uids is None:
                 log.warning(
                     "Folder UIDNEXT unavailable; falling back to SEARCH ALL "
@@ -170,7 +181,9 @@ def fetch_new_emails(since_date, exclude_uids=None):
             # placeholder for empty/unparseable mail), so such a message
             # is triaged/recorded like any other instead of being
             # re-fetched forever and stalling the oldest-first queue.
-            emails.append(_parse_email(data, uid))
+            email = _parse_email(data, uid)
+            email["folder"] = folder
+            emails.append(email)
 
         return emails
     finally:
@@ -232,7 +245,20 @@ def _extract_body(msg):
 def _empty_email(uid, reason):
     log.warning("%s (UID %s); returning an empty placeholder so this "
                 "message does not stall the queue", reason, uid)
-    return {"uid": str(uid), "subject": "", "sender": "", "date": None, "body": ""}
+    return {"uid": str(uid), "subject": "", "sender": "", "date": None,
+            "body": "", "message_id": None}
+
+
+def _message_id(msg):
+    """Message-ID header, trimmed with angle brackets kept, or None.
+
+    Capped at 998 chars to fit the ai_inbox_emails.message_id column
+    (RFC 5322 line limit); the worker uses it to recognise an email
+    moved between folders, which assigns it a new UID.
+    """
+    value = msg.get("Message-ID") or msg.get("Message-Id")
+    text = str(value).strip()[:998] if value else ""
+    return text or None
 
 
 def _subject_sender(msg):
@@ -293,6 +319,7 @@ def _parse_email(data, uid):
         "sender": sender,
         "date": date,
         "body": body,
+        "message_id": _message_id(msg),
     }
 
 
@@ -316,7 +343,7 @@ def _parse_headers(data, uid):
     return {"subject": subject, "sender": sender}
 
 
-def fetch_email_headers(uids, batch_size=_HEADER_FETCH_BATCH_SIZE):
+def fetch_email_headers(uids, batch_size=_HEADER_FETCH_BATCH_SIZE, folder=None):
     """Fetch Subject/From headers for UIDs, headers-only, in batches.
 
     Uses BODY.PEEK[HEADER] on a readonly folder, so mail is not marked
@@ -340,7 +367,7 @@ def fetch_email_headers(uids, batch_size=_HEADER_FETCH_BATCH_SIZE):
     if not wanted:
         return headers
 
-    client = connect()
+    client = connect(folder)
     try:
         for start in range(0, len(wanted), batch_size):
             batch = wanted[start:start + batch_size]
