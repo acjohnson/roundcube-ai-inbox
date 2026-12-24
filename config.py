@@ -93,8 +93,13 @@ class Config:
 
     # Processing
     # First-run baseline window only; after a user has processed mail the
-    # fetch is by UID baseline regardless of age (see imap_client).
+    # fetch is by UID watermark (new arrivals) regardless of age
+    # (see imap_client).
     LOOKBACK_DAYS = int(os.environ.get("LOOKBACK_DAYS", "7"))
     POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "900"))  # seconds (15 min)
     MAX_EMAILS_PER_RUN = int(os.environ.get("MAX_EMAILS_PER_RUN", "50"))
     MAX_EMAIL_CHARS = int(os.environ.get("MAX_EMAIL_CHARS", "3000"))  # per email truncation
+    # Triage pass: emails per LLM call, and body characters shown per
+    # email in the triage prompt (reconcile still gets MAX_EMAIL_CHARS).
+    TRIAGE_BATCH_SIZE = max(1, int(os.environ.get("TRIAGE_BATCH_SIZE", "10")))
+    TRIAGE_BODY_CHARS = max(0, int(os.environ.get("TRIAGE_BODY_CHARS", "1500")))

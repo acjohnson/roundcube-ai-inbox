@@ -57,5 +57,8 @@ services:
       ITEMS_RETENTION_DAYS: ${ITEMS_RETENTION_DAYS:-365}
       EMAILS_RETENTION_DAYS: ${EMAILS_RETENTION_DAYS:-365}
       POLL_INTERVAL: ${POLL_INTERVAL:-900}
+      # Triage pass batching (emails per LLM call / body chars per email).
+      TRIAGE_BATCH_SIZE: ${TRIAGE_BATCH_SIZE:-10}
+      TRIAGE_BODY_CHARS: ${TRIAGE_BODY_CHARS:-1500}
     depends_on:
       - mysql

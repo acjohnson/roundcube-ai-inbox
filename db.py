@@ -14,7 +14,9 @@ from due_dates import compute_due_bucket, parse_due_date, parse_roundcube_prefer
 
 log = logging.getLogger(__name__)
 
-_KNOWN_OPS = ("add", "update", "cancel", "complete")
+_KNOWN_OPS = ("add", "update", "cancel", "complete", "none")
+
+PRIORITIES = ("high", "normal", "low")
 _PREFIX_RE = re.compile(r"^[A-Za-z0-9_]*$")
 _INT_RE = re.compile(r"^-?\d+$")
 
@@ -270,6 +272,30 @@ def init_db():
         _add_column_if_missing(
             cur, "ai_inbox_items", "source_folder", "VARCHAR(255) DEFAULT 'INBOX' AFTER source_uid"
         )
+
+        # Per-email decision columns (plugin PR #8 feature detection):
+        # the plugin turns its email-detail features on only when ALL of
+        # these exist, so create them together in this one migration
+        # step. Old rows stay NULL (they predate decision recording).
+        # message_id is trimmed, with angle brackets, and capped to fit
+        # VARCHAR(998); the lookup index uses a prefix because the full
+        # column is too wide to index on utf8mb4.
+        _add_column_if_missing(
+            cur, "ai_inbox_emails", "message_id", "VARCHAR(998) NULL AFTER processed_at")
+        _add_column_if_missing(
+            cur, "ai_inbox_emails", "decision", "VARCHAR(20) NULL AFTER message_id")
+        _add_column_if_missing(
+            cur, "ai_inbox_emails", "reason", "TEXT NULL AFTER decision")
+        _add_column_if_missing(
+            cur, "ai_inbox_emails", "priority", "VARCHAR(10) NULL AFTER reason")
+        _add_column_if_missing(
+            cur, "ai_inbox_emails", "user_decision", "VARCHAR(10) NULL AFTER priority")
+        _add_column_if_missing(
+            cur, "ai_inbox_items", "priority",
+            "VARCHAR(10) NOT NULL DEFAULT 'normal' AFTER source_subject")
+        _add_index_if_missing(
+            cur, "ai_inbox_emails", "idx_user_message_id",
+            "user_id, message_id(191)")
 
         # --- ai_inbox_emails unique key: (uid, folder) -> (user_id, uid, folder) ---
         # Must run after user_id exists. Pre-existing rows all have
@@ -639,19 +665,142 @@ def get_processed_uids(user_id, folder):
     return {row["uid"] for row in rows}
 
 
+def _normalize_priority(value, default=None):
+    """Validated priority ('high'|'normal'|'low') or ``default``."""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in PRIORITIES:
+            return text
+    return default
+
+
+def _normalize_message_id(value):
+    """Trimmed Message-ID (angle brackets kept), capped at 998 chars.
+
+    Returns None for missing/blank values so the column stays NULL.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return text[:998]
+
+
 def _insert_email_cur(cur, user_id, folder, email):
+    # INSERT IGNORE keeps an existing (user_id, uid, folder) row intact,
+    # which is also what guarantees user_decision (written by the plugin)
+    # is never changed here: a re-recorded email is ignored wholesale.
+    # ``folder`` in the dict wins over the parameter so one transaction
+    # can record a multi-folder batch.
     cur.execute(
-        """INSERT IGNORE INTO ai_inbox_emails (user_id, uid, folder, subject, sender, date)
-           VALUES (%s, %s, %s, %s, %s, %s)""",
+        """INSERT IGNORE INTO ai_inbox_emails
+               (user_id, uid, folder, subject, sender, date,
+                message_id, decision, reason, priority, user_decision)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
         (
             user_id,
             str(email["uid"]),
-            folder,
+            email.get("folder") or folder,
             email.get("subject"),
             email.get("sender"),
             email.get("date"),
+            _normalize_message_id(email.get("message_id")),
+            email.get("decision"),
+            email.get("reason"),
+            _normalize_priority(email.get("priority")),
+            email.get("user_decision"),
         ),
     )
+
+
+def get_email_by_message_id(user_id, message_id):
+    """Most recently processed email row for this user with this Message-ID.
+
+    Used to recognise an email that was moved between folders (which
+    assigns it a new UID): the copy keeps the original's decision.
+    Returns a dict row or None. The lookup rides idx_user_message_id
+    (prefix index on message_id).
+    """
+    normalized = _normalize_message_id(message_id)
+    if normalized is None:
+        return None
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT id, user_id, uid, folder, subject, sender, date,
+                      message_id, decision, reason, priority, user_decision,
+                      processed_at
+               FROM ai_inbox_emails
+               WHERE user_id = %s AND message_id = %s
+               ORDER BY processed_at DESC, id DESC
+               LIMIT 1""",
+            (user_id, normalized),
+        )
+        row = cur.fetchone()
+    finally:
+        cur.close()
+        conn.close()
+    return dict(row) if row else None
+
+
+def get_decided_email_examples(user_id, limit=30):
+    """Latest emails the user decided on, balanced between track/skip.
+
+    "Decided" means the plugin wrote ``user_decision`` (track|skip);
+    these become few-shot examples in the triage prompt. Returns up to
+    ``limit`` dicts ({sender, subject, decision}) -- tracks first, then
+    skips -- splitting the limit evenly and topping up from the majority
+    side when the other side has fewer.
+    """
+    if limit <= 0:
+        return []
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        def fetch(decision, count, exclude_ids=()):
+            sql = """SELECT id, sender, subject, user_decision
+                     FROM ai_inbox_emails
+                     WHERE user_id = %s AND user_decision = %s"""
+            params = [user_id, decision]
+            if exclude_ids:
+                placeholders = ", ".join(["%s"] * len(exclude_ids))
+                sql += f" AND id NOT IN ({placeholders})"
+                params.extend(exclude_ids)
+            sql += " ORDER BY processed_at DESC, id DESC LIMIT %s"
+            params.append(count)
+            cur.execute(sql, params)
+            return list(cur.fetchall())
+
+        per_side = max(1, limit // 2)
+        tracks = fetch("track", per_side)
+        skips = fetch("skip", per_side)
+        chosen = tracks + skips
+        if len(chosen) < limit:
+            seen = {row["id"] for row in chosen}
+            # Top up from whichever side still has undecided-by-us rows,
+            # preferring the longer side's next-most-recent rows.
+            for decision in ("track", "skip"):
+                if len(chosen) >= limit:
+                    break
+                extra = fetch(decision, limit - len(chosen), seen)
+                for row in extra:
+                    if len(chosen) >= limit:
+                        break
+                    chosen.append(row)
+                    seen.add(row["id"])
+        return [
+            {
+                "sender": row.get("sender") or "",
+                "subject": row.get("subject") or "",
+                "decision": row.get("user_decision"),
+            }
+            for row in chosen
+        ]
+    finally:
+        cur.close()
+        conn.close()
 
 
 def get_active_items(user_id):
@@ -666,7 +815,8 @@ def get_active_items(user_id):
     try:
         cur.execute(
             """SELECT id, user_id, title, description, due_bucket, due_date, status,
-                      source_uid, source_folder, source_subject, created_at, updated_at
+                      priority, source_uid, source_folder, source_subject,
+                      created_at, updated_at
                FROM ai_inbox_items
                WHERE user_id = %s AND status = 'active'
                ORDER BY due_date IS NULL ASC, due_date ASC, updated_at DESC, id ASC""",
@@ -747,16 +897,49 @@ def _normalize_item_id(value):
     return None
 
 
-def _validated_source_uid(action, batch_uids):
+def _batch_pairs(batch_uids, default_folder, emails=()):
+    """Normalise batch identifiers to a set of (folder, uid_str) pairs.
+
+    Accepts plain UIDs (paired with ``default_folder`` -- the historic
+    single-folder calling convention) and (folder, uid) tuples, and
+    always unions in the pairs derived from ``emails`` themselves,
+    since those emails *are* the batch. UIDs are only unique within a
+    folder, so everything downstream keys on the pair.
+    """
+    pairs = set()
+    for item in batch_uids or ():
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            pairs.add((str(item[0]), str(item[1])))
+        else:
+            pairs.add((str(default_folder), str(item)))
+    for email in emails or ():
+        pairs.add((str(email.get("folder") or default_folder), str(email["uid"])))
+    return pairs
+
+
+def _validated_source(action, batch_pairs, default_folder):
+    """(source_uid, source_folder) for an action, validated against the batch.
+
+    The action's own source_folder wins (the worker stamps it); a
+    source_uid that is not in this batch's (folder, uid) pairs is
+    dropped to NULL rather than pointing at an unrelated email that
+    merely shares the UID in another folder.
+    """
+    folder = action.get("source_folder")
+    if not isinstance(folder, str) or not folder.strip():
+        folder = default_folder
+    else:
+        folder = folder.strip()
     raw = action.get("source_uid")
     if raw is None:
-        return None
-    if str(raw) in batch_uids:
-        return str(raw)
+        return None, folder
+    if (folder, str(raw)) in batch_pairs:
+        return str(raw), folder
     log.warning(
-        "Action source_uid %r is not in this batch; storing NULL instead", raw
+        "Action source_uid %r (folder %r) is not in this batch; "
+        "storing NULL instead", raw, folder,
     )
-    return None
+    return None, folder
 
 
 def _apply_actions_cur(cur, actions, user_id, folder, valid_item_ids, batch_uids, today):
@@ -775,7 +958,7 @@ def _apply_actions_cur(cur, actions, user_id, folder, valid_item_ids, batch_uids
         normalized = _normalize_item_id(raw_id)
         if normalized is not None:
             valid_ids.add(normalized)
-    batch = {str(uid) for uid in (batch_uids or set())}
+    batch = _batch_pairs(batch_uids, folder)
 
     for action in actions or []:
         if not isinstance(action, dict):
@@ -790,6 +973,12 @@ def _apply_actions_cur(cur, actions, user_id, folder, valid_item_ids, batch_uids
             log.warning("Skipping invalid action (unknown op %r): %r", op_raw, action)
             continue
 
+        if op == "none":
+            # Explicit "nothing to do for this email" (validated by the
+            # worker against the active items before we get here).
+            log.debug("Action none: %s", action.get("reason") or "")
+            continue
+
         if op == "add":
             title = action.get("title")
             if not isinstance(title, str) or not title.strip():
@@ -800,24 +989,58 @@ def _apply_actions_cur(cur, actions, user_id, folder, valid_item_ids, batch_uids
                 log.warning("Skipping invalid add action (description must be a string): %r", action)
                 continue
             due_date = parse_due_date(action.get("due_date")) if "due_date" in action else None
-            source_folder = action.get("source_folder")
-            if not isinstance(source_folder, str) or not source_folder.strip():
-                source_folder = folder
+            source_uid, source_folder = _validated_source(action, batch, folder)
             source_subject = action.get("source_subject")
             if not isinstance(source_subject, str):
                 source_subject = None
+            priority = _normalize_priority(action.get("priority"), "normal")
+
+            if source_uid is not None:
+                # The plugin may already have inserted an item for this
+                # very email (it writes items itself). Treat that like
+                # any other active item: update it instead of adding a
+                # second one for the same email.
+                cur.execute(
+                    """SELECT id FROM ai_inbox_items
+                       WHERE user_id = %s AND status = 'active'
+                         AND source_uid = %s AND source_folder = %s
+                       ORDER BY id ASC LIMIT 1""",
+                    (user_id, source_uid, source_folder),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    cur.execute(
+                        """UPDATE ai_inbox_items
+                           SET title = %s, description = %s, due_date = %s,
+                               due_bucket = %s, priority = %s
+                           WHERE id = %s AND user_id = %s AND status = 'active'""",
+                        (
+                            title.strip(),
+                            description,
+                            due_date,
+                            compute_due_bucket(due_date, today),
+                            priority,
+                            existing["id"],
+                            user_id,
+                        ),
+                    )
+                    if cur.rowcount:
+                        counts["updated"] += 1
+                    continue
+
             cur.execute(
                 """INSERT INTO ai_inbox_items
                        (user_id, title, description, due_bucket, due_date, status,
-                        source_uid, source_folder, source_subject)
-                   VALUES (%s, %s, %s, %s, %s, 'active', %s, %s, %s)""",
+                        priority, source_uid, source_folder, source_subject)
+                   VALUES (%s, %s, %s, %s, %s, 'active', %s, %s, %s, %s)""",
                 (
                     user_id,
                     title.strip(),
                     description,
                     compute_due_bucket(due_date, today),
                     due_date,
-                    _validated_source_uid(action, batch),
+                    priority,
+                    source_uid,
                     source_folder,
                     source_subject,
                 ),
@@ -892,6 +1115,21 @@ def _apply_actions_cur(cur, actions, user_id, folder, valid_item_ids, batch_uids
             params.append(due_date)
             assignments.append("due_bucket = %s")
             params.append(compute_due_bucket(due_date, today))
+        if not skip_action and "priority" in action:
+            priority = _normalize_priority(action.get("priority"))
+            if priority is None:
+                # Ignore just this field rather than dropping the whole
+                # update: a near-miss priority word shouldn't lose a
+                # legitimate title/date change. (The worker stamps a
+                # validated priority from the triage decision anyway.)
+                log.warning(
+                    "Ignoring invalid priority %r in update action for "
+                    "item_id %s; keeping the stored priority",
+                    action.get("priority"), item_id,
+                )
+            else:
+                assignments.append("priority = %s")
+                params.append(priority)
 
         if skip_action:
             continue
@@ -921,15 +1159,21 @@ def apply_actions_and_record_emails(actions, emails, user_id, folder,
     database error anywhere rolls back both the actions and the email
     records, so the batch is retried next cycle with no duplicates and no
     losses. ``emails`` is an iterable of email dicts (uid/subject/sender/
-    date) from this batch.
+    date, plus optional folder/message_id/decision/reason/priority/
+    user_decision) from this batch; each email's own ``folder`` wins
+    over the ``folder`` parameter so a multi-folder batch records in
+    this one transaction. ``batch_uids`` may be plain UIDs or
+    (folder, uid) pairs.
     """
     if today is None:
         from due_dates import today_in_timezone
 
         today = today_in_timezone()
     emails = list(emails or [])
-    if batch_uids is None:
-        batch_uids = {str(email["uid"]) for email in emails}
+    # (folder, uid) pairs for source validation: the caller's batch_uids
+    # (plain UIDs or pairs) unioned with the pairs from the emails
+    # themselves -- those emails are the batch.
+    batch_uids = _batch_pairs(batch_uids, folder, emails)
 
     conn = get_connection()
     cur = conn.cursor()

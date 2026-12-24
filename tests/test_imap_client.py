@@ -150,13 +150,37 @@ def test_fetched_email_fields(fake_imap, monkeypatch):
     assert email["date"] is not None
 
 
+def test_parse_email_extracts_message_id_trimmed_with_brackets():
+    from tests.conftest import make_raw_email
+
+    raw = make_raw_email(9, message_id="<abc.123@mail.example>")
+    email = imap_client._parse_email({9: {1: raw}}, 9)
+    assert email["message_id"] == "<abc.123@mail.example>"
+
+    # No Message-ID header at all -> None (moved-email dedup skipped).
+    email = imap_client._parse_email({9: {1: make_raw_email(9)}}, 9)
+    assert email["message_id"] is None
+
+
+def test_fetch_new_emails_stamps_folder_and_honours_limit(fake_imap, monkeypatch):
+    monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 10)
+    fake_imap.reset([1, 2, 3])
+
+    emails = imap_client.fetch_new_emails(
+        SINCE, exclude_uids=set(), folder="Alert", limit=2)
+
+    assert _uids(emails) == ["1", "2"]  # oldest first, capped at the limit
+    assert all(e["folder"] == "Alert" for e in emails)
+    assert fake_imap.select_calls == [("Alert", True)]
+
+
 def test_parse_email_no_bytes_returns_placeholder_not_unbound():
     # Regression: locals could be referenced before assignment when a
     # fetch result contained no bytes parts.
     for data in ({}, None, {7: {}}, {7: {1: "not-bytes"}}, {7: {1: None}}):
         email = imap_client._parse_email(data, 7)
         assert email == {"uid": "7", "subject": "", "sender": "",
-                         "date": None, "body": ""}
+                         "date": None, "body": "", "message_id": None}
 
 
 def test_empty_message_is_returned_not_dropped(fake_imap, monkeypatch):

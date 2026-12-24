@@ -16,14 +16,19 @@ TODAY = date(2026, 1, 15)
 ALICE = 7
 
 
-def make_email(uid):
-    return {
+def make_email(uid, folder=None, message_id=None, subject=None, sender=None):
+    email = {
         "uid": str(uid),
-        "subject": f"Subject {uid}",
-        "sender": "Sender <s@example.com>",
+        "subject": subject if subject is not None else f"Subject {uid}",
+        "sender": sender if sender is not None else "Sender <s@example.com>",
         "date": datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc),
         "body": f"Body {uid}",
     }
+    if folder is not None:
+        email["folder"] = folder
+    if message_id is not None:
+        email["message_id"] = message_id
+    return email
 
 
 class FakeDB:
@@ -52,6 +57,10 @@ class FakeDB:
         self.null_folders = {}
         self.null_folders_calls = 0
         self.null_emails = []  # dicts: id/uid/subject/sender/folder
+        # Multi-folder / decisions state
+        self.message_id_map = {}   # message_id -> processed email row dict
+        self.examples = []         # get_decided_email_examples result
+        self.applied_emails = []   # copies of emails passed to apply, per call
 
     # --- user resolution ---
     def resolve_roundcube_user_id(self):
@@ -122,7 +131,17 @@ class FakeDB:
 
     def get_processed_uids(self, user_id, folder):
         self.events.append(("get_processed", user_id, folder))
-        return {uid for (u, _f, uid) in self.processed if u == user_id}
+        return {uid for (u, f, uid) in self.processed
+                if u == user_id and f == folder}
+
+    def get_email_by_message_id(self, user_id, message_id):
+        self.events.append(("get_by_message_id", user_id, message_id))
+        row = self.message_id_map.get(message_id)
+        return dict(row) if row else None
+
+    def get_decided_email_examples(self, user_id):
+        self.events.append(("get_examples", user_id))
+        return [dict(e) for e in self.examples]
 
     def get_active_items(self, user_id):
         self.events.append(("get_active_items", user_id))
@@ -135,17 +154,25 @@ class FakeDB:
                             valid_item_ids, batch_uids, today))
         if self.apply_error:
             raise self.apply_error
+        self.applied_emails.append([dict(e) for e in emails])
         for e in emails:
-            self.processed.add((user_id, folder, str(e["uid"])))
+            self.processed.add((user_id, e.get("folder") or folder, str(e["uid"])))
         return {"added": 1, "updated": 0, "cancelled": 0, "completed": 0}
+
+    def recorded_emails(self):
+        """All email dicts passed to apply across calls this test ran."""
+        return [e for batch in self.applied_emails for e in batch]
 
 
 @pytest.fixture()
 def harness(monkeypatch):
     fake_db = FakeDB()
-    state = {"emails": [], "fetch_error": None, "llm_actions": [], "llm_error": None,
-             "llm_calls": [], "fetch_calls": [], "tz_calls": [],
-             "header_map": {}, "header_error": None, "header_calls": []}
+    state = {"emails": [], "fetch_error": None, "fetch_errors": {},
+             "llm_actions": [], "llm_error": None,
+             "triage_calls": [], "reconcile_calls": [], "triage_map": {},
+             "fetch_calls": [], "tz_calls": [],
+             "header_map": {}, "header_error": None, "header_errors": {},
+             "header_calls": []}
 
     monkeypatch.setattr(worker.db, "resolve_roundcube_user_id", fake_db.resolve_roundcube_user_id)
     monkeypatch.setattr(worker.db, "claim_null_user_rows", fake_db.claim_null_user_rows)
@@ -163,32 +190,77 @@ def harness(monkeypatch):
     monkeypatch.setattr(worker.db, "recalculate_due_buckets", fake_db.recalculate_due_buckets)
     monkeypatch.setattr(worker.db, "get_processed_uids", fake_db.get_processed_uids)
     monkeypatch.setattr(worker.db, "get_active_items", fake_db.get_active_items)
+    monkeypatch.setattr(worker.db, "get_email_by_message_id",
+                        fake_db.get_email_by_message_id)
+    monkeypatch.setattr(worker.db, "get_decided_email_examples",
+                        fake_db.get_decided_email_examples)
     monkeypatch.setattr(worker.db, "apply_actions_and_record_emails",
                         fake_db.apply_actions_and_record_emails)
 
-    def fake_fetch(since, exclude_uids=None):
-        state["fetch_calls"].append({"since": since, "exclude": exclude_uids})
+    def fake_fetch(since, exclude_uids=None, folder=None, limit=None):
+        requested = folder or Config.IMAP_FOLDER
+        state["fetch_calls"].append({"since": since, "exclude": exclude_uids,
+                                     "folder": requested, "limit": limit})
         fake_db.events.append("fetch")
-        if state["fetch_error"]:
-            raise state["fetch_error"]
-        # Respect the exclusion like the real fetch_new_emails does.
+        error = state["fetch_errors"].get(requested) or state["fetch_error"]
+        if error:
+            raise error
+        # Respect the folder and the exclusion like the real
+        # fetch_new_emails does; emails without a folder belong to
+        # whichever folder is being fetched (single-folder tests).
         exclude = {str(u) for u in (exclude_uids or set())}
-        return [e for e in state["emails"] if str(e["uid"]) not in exclude]
+        fetched = [
+            e for e in state["emails"]
+            if (e.get("folder") or requested) == requested
+            and str(e["uid"]) not in exclude
+        ]
+        return fetched if limit is None else fetched[:limit]
 
-    def fake_llm(current_items, new_emails, today=None, timezone_name=None):
-        state["llm_calls"].append((current_items, new_emails, today, timezone_name))
-        fake_db.events.append("llm")
+    def fake_triage(emails, *, settings=None, examples=None, active_titles=None,
+                    today=None, timezone_name=None, batch_size=None, body_chars=None):
+        state["triage_calls"].append({
+            "emails": list(emails), "settings": settings, "examples": examples,
+            "active_titles": active_titles, "today": today,
+            "timezone_name": timezone_name,
+        })
+        fake_db.events.append("triage")
+        if state["llm_error"]:
+            raise state["llm_error"]
+        # Default: track everything (the pre-decisions behaviour); tests
+        # override per (folder, uid) via state["triage_map"]. A map value
+        # of None means "the LLM gave no decision for this email".
+        decisions = {}
+        for email in emails:
+            key = (email.get("folder") or Config.IMAP_FOLDER, str(email["uid"]))
+            verdict = state["triage_map"].get(key, {
+                "decision": "track", "priority": "normal",
+                "reason": f"Tracked {key[1]}",
+            })
+            if verdict is not None:
+                decisions[key] = verdict
+        return decisions
+
+    def fake_reconcile(tracked_emails, current_items, today=None, timezone_name=None):
+        state["reconcile_calls"].append(
+            (list(tracked_emails), current_items, today, timezone_name))
+        fake_db.events.append("reconcile")
         if state["llm_error"]:
             raise state["llm_error"]
         return state["llm_actions"]
 
-    def fake_fetch_headers(uids, batch_size=100):
-        state["header_calls"].append((list(uids), batch_size))
+    def fake_fetch_headers(uids, batch_size=100, folder=None):
+        state["header_calls"].append((list(uids), batch_size, folder))
         fake_db.events.append("fetch_headers")
-        if state["header_error"]:
-            raise state["header_error"]
-        wanted = {str(u) for u in uids}
-        return {str(k): v for k, v in state["header_map"].items() if str(k) in wanted}
+        error = state["header_errors"].get(folder) or state["header_error"]
+        if error:
+            raise error
+        result = {}
+        for uid in uids:
+            for key in ((folder, str(uid)), str(uid)):
+                if key in state["header_map"]:
+                    result[str(uid)] = state["header_map"][key]
+                    break
+        return result
 
     def fake_today(tz=None):
         state["tz_calls"].append(tz)
@@ -198,7 +270,8 @@ def harness(monkeypatch):
     monkeypatch.setattr(worker.imap_client, "fetch_email_headers", fake_fetch_headers)
     monkeypatch.setattr(worker.imap_client, "get_lookback_date",
                         lambda tz_name=None: datetime(2026, 1, 8, tzinfo=timezone.utc))
-    monkeypatch.setattr(worker.llm_client, "call_llm", fake_llm)
+    monkeypatch.setattr(worker.llm_client, "triage_emails", fake_triage)
+    monkeypatch.setattr(worker.llm_client, "reconcile_actions", fake_reconcile)
     monkeypatch.setattr(worker, "today_in_timezone", fake_today)
     monkeypatch.setattr(Config, "BACKFILL_NULL_USER_ROWS", "auto")
     monkeypatch.setattr(Config, "TIMEZONE", "")
@@ -217,7 +290,7 @@ def test_unknown_user_does_not_process_mail(harness):
     worker.run_once()
 
     assert state["fetch_calls"] == []
-    assert state["llm_calls"] == []
+    assert state["triage_calls"] == [] and state["reconcile_calls"] == []
     assert not any(isinstance(e, tuple) and e[0] == "start_run" for e in fake_db.events)
 
 
@@ -323,7 +396,7 @@ def test_only_this_users_items_sent_to_llm_and_validated(harness):
 
     worker.run_once()
 
-    ((items_sent, _emails_sent, today_sent, tz_sent),) = state["llm_calls"]
+    ((_tracked_sent, items_sent, today_sent, tz_sent),) = state["reconcile_calls"]
     assert [i["id"] for i in items_sent] == [11]  # not user 99's item 22
     assert today_sent == TODAY
     assert tz_sent == "UTC"  # no explicit env, no preferences -> UTC
@@ -332,7 +405,7 @@ def test_only_this_users_items_sent_to_llm_and_validated(harness):
                    if isinstance(e, tuple) and e[0] == "apply_and_record"][0]
     _name, _actions, _uids, valid_item_ids, batch_uids, today_arg = apply_event
     assert valid_item_ids == {11}
-    assert batch_uids == {"100"}
+    assert batch_uids == {(Config.IMAP_FOLDER, "100")}
     assert today_arg == TODAY
 
 
@@ -397,7 +470,8 @@ def test_auto_single_roundcube_user_claims_without_imap(harness, monkeypatch):
 
     assert fake_db.claimed == [ALICE]
     assert state["header_calls"] == []  # single-user path needs no IMAP check
-    assert state["llm_calls"] == []     # claimed UID excluded via processed
+    # claimed UID excluded via processed
+    assert state["triage_calls"] == [] and state["reconcile_calls"] == []
     names = _event_names(fake_db)
     assert names.index("claim") < names.index("get_processed")
 
@@ -420,10 +494,11 @@ def test_auto_matching_mailbox_claims(harness, monkeypatch):
     worker.run_once()
 
     assert fake_db.claimed == [ALICE]
-    # Only comparable rows are fetched (the both-empty row is not).
-    assert state["header_calls"] == [(["100", "999"], 100)]
-    # Claimed 100 is not processed again; only new 102 reaches the LLM.
-    assert [e["uid"] for (_i, emails, _t, _tz) in state["llm_calls"] for e in emails] == ["102"]
+    # Only comparable rows are fetched (the both-empty row is not), for
+    # their own folder.
+    assert state["header_calls"] == [(["100", "999"], 100, "INBOX")]
+    # Claimed 100 is not processed again; only new 102 reaches triage.
+    assert [e["uid"] for call in state["triage_calls"] for e in call["emails"]] == ["102"]
     names = _event_names(fake_db)
     assert names.index("claim") < names.index("get_processed")
 
@@ -473,19 +548,76 @@ def test_auto_deleted_only_claims_nothing(harness):
     assert fake_db.claimed == []
 
 
-def test_auto_other_folder_blocks_claim_without_imap(harness):
+def test_auto_multiple_folders_each_verified_against_their_own_folder(harness):
+    """NULL rows in several folders: each folder is checked against
+    this mailbox's headers *for that folder*; claiming needs matches
+    and no mismatches overall."""
     fake_db, state = harness
     fake_db.users_count = 2
     _seed_null_emails(fake_db, [
         {"id": 1, "uid": "100", "subject": "Subject 100",
-         "sender": "Sender <s@example.com>", "folder": "INBOX"}])
-    fake_db.null_folders["Archive"] = 2
-    fake_db.null_counts["ai_inbox_emails"] = 3
-    state["header_map"] = {"100": {"subject": "Subject 100",
-                                   "sender": "Sender <s@example.com>"}}
+         "sender": "Sender <s@example.com>", "folder": "INBOX"},
+        {"id": 2, "uid": "200", "subject": "Archived 200",
+         "sender": "Sender <s@example.com>", "folder": "Archive"},
+    ])
+    state["header_map"] = {
+        ("INBOX", "100"): {"subject": "Subject 100",
+                           "sender": "Sender <s@example.com>"},
+        ("Archive", "200"): {"subject": "Archived 200",
+                             "sender": "Sender <s@example.com>"},
+    }
+    worker.run_once()
+    assert fake_db.claimed == [ALICE]
+    assert state["header_calls"] == [(["200"], 100, "Archive"),
+                                     (["100"], 100, "INBOX")]
+
+
+def test_auto_unverifiable_other_folder_blocks_claim_but_not_processing(harness):
+    """A non-default folder whose check fails (e.g. deleted from the
+    mailbox) blocks claiming, but the cycle still processes mail --
+    unlike the default folder, whose check failure fails the run."""
+    fake_db, state = harness
+    fake_db.users_count = 2
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "100", "subject": "Subject 100",
+         "sender": "Sender <s@example.com>", "folder": "INBOX"},
+        {"id": 2, "uid": "200", "subject": "Archived 200",
+         "sender": "Sender <s@example.com>", "folder": "Archive"},
+    ])
+    state["header_map"] = {
+        ("INBOX", "100"): {"subject": "Subject 100",
+                           "sender": "Sender <s@example.com>"},
+    }
+    state["header_errors"] = {"Archive": RuntimeError("folder gone")}
+    state["emails"] = [make_email(300)]
+
+    worker.run_once()
+
+    assert fake_db.claimed == []
+    # Processing continued: the fresh email was fetched and triaged...
+    assert [e["uid"] for call in state["triage_calls"] for e in call["emails"]] == ["300"]
+    # ...and the run itself did not fail.
+    run = list(fake_db.runs.values())[0]
+    assert run["error"] is None
+
+
+def test_auto_mismatch_in_other_folder_blocks_claim(harness):
+    fake_db, state = harness
+    fake_db.users_count = 2
+    _seed_null_emails(fake_db, [
+        {"id": 1, "uid": "100", "subject": "Subject 100",
+         "sender": "Sender <s@example.com>", "folder": "INBOX"},
+        {"id": 2, "uid": "200", "subject": "Archived 200",
+         "sender": "Sender <s@example.com>", "folder": "Archive"},
+    ])
+    state["header_map"] = {
+        ("INBOX", "100"): {"subject": "Subject 100",
+                           "sender": "Sender <s@example.com>"},
+        ("Archive", "200"): {"subject": "Someone else's mail",
+                             "sender": "Other <o@x>"},
+    }
     worker.run_once()
     assert fake_db.claimed == []
-    assert state["header_calls"] == []
 
 
 def test_auto_imap_failure_fails_run_without_processing(harness):
@@ -501,7 +633,7 @@ def test_auto_imap_failure_fails_run_without_processing(harness):
 
     assert fake_db.claimed == []
     assert state["fetch_calls"] == []  # never got to processing mail
-    assert state["llm_calls"] == []
+    assert state["triage_calls"] == [] and state["reconcile_calls"] == []
     run = list(fake_db.runs.values())[0]
     assert "IMAP down" in run["error"]
 
@@ -607,8 +739,9 @@ def test_run_once_uses_chosen_timezone_everywhere(harness, monkeypatch):
     worker.run_once()
 
     assert state["tz_calls"] == ["Europe/Paris"]
-    ((_items, _emails, _today, tz_sent),) = state["llm_calls"]
-    assert tz_sent == "Europe/Paris"
+    (triage_call,) = state["triage_calls"]
+    assert triage_call["timezone_name"] == "Europe/Paris"
+    assert triage_call["today"] == TODAY
 
 
 def test_init_db_with_retry_recovers_from_transient_failure(monkeypatch):
@@ -713,6 +846,403 @@ def test_prune_failure_does_not_fail_run(harness, monkeypatch):
 
     worker.run_once()
 
-    assert state["llm_calls"]  # mail still processed
+    assert state["triage_calls"]  # mail still processed
     run = list(fake_db.runs.values())[0]
     assert run["error"] is None
+
+
+# --- Multi-folder watching, settings, decisions -----------------------------
+
+def _set_settings(fake_db, **settings):
+    fake_db.preferences = {"ai_inbox_settings": settings}
+
+
+def _recorded_by_key(fake_db):
+    return {
+        (e.get("folder") or Config.IMAP_FOLDER, str(e["uid"])): e
+        for e in fake_db.recorded_emails()
+    }
+
+
+def _applied_actions(fake_db):
+    event = [e for e in fake_db.events
+             if isinstance(e, tuple) and e[0] == "apply_and_record"][0]
+    return event[1]
+
+
+def test_two_folders_same_uid_are_decided_independently(harness):
+    fake_db, state = harness
+    _set_settings(fake_db, folders=["INBOX", "Alert"])
+    state["emails"] = [
+        make_email(5, folder="INBOX", subject="Dentist moved"),
+        make_email(5, folder="Alert", subject="Nightly backup ok"),
+    ]
+    state["triage_map"] = {
+        ("INBOX", "5"): {"decision": "track", "priority": "normal",
+                         "reason": "Appointment moved"},
+        ("Alert", "5"): {"decision": "skip", "priority": "low",
+                         "reason": "Routine backup report"},
+    }
+    state["llm_actions"] = [
+        {"op": "add", "title": "Dentist", "source_folder": "INBOX",
+         "source_uid": "5", "priority": "normal"}]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[("INBOX", "5")]["decision"] == "track"
+    assert recorded[("Alert", "5")]["decision"] == "skip"
+    assert fake_db.processed == {
+        (ALICE, "INBOX", "5"), (ALICE, "Alert", "5")}
+    (_n, _a, _u, _v, batch_uids, _t) = [
+        e for e in fake_db.events
+        if isinstance(e, tuple) and e[0] == "apply_and_record"][0]
+    assert batch_uids == {("INBOX", "5"), ("Alert", "5")}
+
+
+def test_failing_folder_does_not_block_others_and_is_recorded_on_run(harness):
+    fake_db, state = harness
+    _set_settings(fake_db, folders=["INBOX", "Gone"])
+    state["emails"] = [make_email(7, folder="INBOX")]
+    state["fetch_errors"] = {"Gone": RuntimeError("folder does not exist")}
+    state["llm_actions"] = [
+        {"op": "add", "title": "Task", "source_folder": "INBOX",
+         "source_uid": "7"}]
+
+    worker.run_once()
+
+    # The healthy folder was still processed and saved...
+    assert fake_db.processed == {(ALICE, "INBOX", "7")}
+    # ...and the failure is recorded on the run.
+    run = list(fake_db.runs.values())[0]
+    assert "Gone" in run["error"]
+    assert "folder does not exist" in run["error"]
+    assert run["emails_processed"] == 1
+
+
+def test_newly_added_folder_starts_from_lookback_baseline(harness):
+    fake_db, state = harness
+    _set_settings(fake_db, folders=["INBOX", "NewFolder"])
+    fake_db.processed = {(ALICE, "INBOX", "100")}  # INBOX long established
+    state["emails"] = [make_email(7, folder="NewFolder")]
+    state["llm_actions"] = [
+        {"op": "add", "title": "Task", "source_folder": "NewFolder",
+         "source_uid": "7"}]
+
+    worker.run_once()
+
+    by_folder = {c["folder"]: c for c in state["fetch_calls"]}
+    # Established folder: watermark exclusion. Brand-new folder: no
+    # processed mail yet, so fetch_new_emails applies the LOOKBACK_DAYS
+    # baseline instead of a watermark.
+    assert by_folder["INBOX"]["exclude"] == {"100"}
+    assert by_folder["NewFolder"]["exclude"] == set()
+    assert (ALICE, "NewFolder", "7") in fake_db.processed
+
+
+def test_busy_folder_cannot_starve_other_folders(harness, monkeypatch):
+    fake_db, state = harness
+    monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 4)
+    _set_settings(fake_db, folders=["INBOX", "Alert"])
+    state["emails"] = (
+        [make_email(i, folder="INBOX") for i in range(1, 11)]
+        + [make_email(1, folder="Alert")]
+    )
+    state["llm_actions"] = []
+
+    worker.run_once()
+
+    limits = {c["folder"]: c["limit"] for c in state["fetch_calls"]}
+    assert limits == {"INBOX": 2, "Alert": 2}  # fair halves of 4
+    assert (ALICE, "Alert", "1") in fake_db.processed  # not starved
+    assert len([p for p in fake_db.processed if p[1] == "INBOX"]) == 2
+
+
+def test_fair_share_splits_budget_with_ceiling():
+    assert worker._fair_share(50, 2) == 25
+    assert worker._fair_share(50, 3) == 17
+    assert worker._fair_share(2, 3) == 1   # everyone gets at least one
+    assert worker._fair_share(0, 3) == 0
+    assert worker._fair_share(10, 0) == 0
+
+
+def test_moved_email_copies_decision_without_llm(harness):
+    fake_db, state = harness
+    _set_settings(fake_db, folders=["INBOX", "Alert"])
+    # Originals already processed (in INBOX); the same messages now
+    # appear in Alert with new UIDs but identical Message-IDs.
+    fake_db.message_id_map = {
+        "<m1@x>": {"folder": "INBOX", "uid": "5", "decision": "track",
+                   "reason": "Critical alert firing", "priority": "high",
+                   "user_decision": None},
+        "<m2@x>": {"folder": "INBOX", "uid": "6", "decision": "skip",
+                   "reason": "Routine report", "priority": "low",
+                   "user_decision": None},
+        "<m3@x>": {"folder": "INBOX", "uid": "7", "decision": "review",
+                   "reason": "Unclear invoice", "priority": "normal",
+                   "user_decision": None},
+        "<m4@x>": {"folder": "INBOX", "uid": "8", "decision": "review",
+                   "reason": "Unclear invoice", "priority": "normal",
+                   "user_decision": "skip"},
+    }
+    state["emails"] = [
+        make_email(91, folder="Alert", message_id="<m1@x>"),
+        make_email(92, folder="Alert", message_id="<m2@x>"),
+        make_email(93, folder="Alert", message_id="<m3@x>"),
+        make_email(94, folder="Alert", message_id="<m4@x>"),
+    ]
+
+    worker.run_once()
+
+    # No LLM call at all for moved copies.
+    assert state["triage_calls"] == []
+    assert state["reconcile_calls"] == []
+    recorded = _recorded_by_key(fake_db)
+    # track copy keeps the original decision verbatim...
+    assert recorded[("Alert", "91")]["decision"] == "track"
+    assert recorded[("Alert", "91")]["reason"] == "Critical alert firing"
+    assert recorded[("Alert", "91")]["priority"] == "high"
+    assert recorded[("Alert", "91")]["user_decision"] is None
+    # ...a skipped original becomes "duplicate"...
+    assert recorded[("Alert", "92")]["decision"] == "duplicate"
+    # ...as does an undecided review...
+    assert recorded[("Alert", "93")]["decision"] == "duplicate"
+    # ...but a review the user has since decided keeps review + their call.
+    assert recorded[("Alert", "94")]["decision"] == "review"
+    assert recorded[("Alert", "94")]["user_decision"] == "skip"
+    assert (ALICE, "Alert", "91") in fake_db.processed
+
+
+def test_missing_llm_decision_is_still_recorded_as_review(harness):
+    fake_db, state = harness
+    state["emails"] = [make_email(100), make_email(101)]
+    # The LLM never decides uid 101 (both asks): the harness returns no
+    # verdict for it. It must still be recorded (as review), not stranded
+    # below the UID watermark.
+    state["triage_map"] = {
+        (Config.IMAP_FOLDER, "101"): None,
+        (Config.IMAP_FOLDER, "100"): {"decision": "track",
+                                      "priority": "normal", "reason": "Task"},
+    }
+    state["llm_actions"] = [
+        {"op": "add", "title": "Task", "source_uid": "100"}]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[(Config.IMAP_FOLDER, "101")]["decision"] == "review"
+    assert recorded[(Config.IMAP_FOLDER, "101")]["reason"] == \
+        "The LLM gave no decision"
+    assert fake_db.processed == {
+        (ALICE, Config.IMAP_FOLDER, "100"), (ALICE, Config.IMAP_FOLDER, "101")}
+
+
+@pytest.mark.parametrize("unsure,expected_decision,expected_priority", [
+    ("track", "track", "low"),
+    ("skip", "skip", "normal"),
+    ("review", "review", "normal"),
+])
+def test_unsure_setting_applied_in_code(harness, unsure,
+                                        expected_decision, expected_priority):
+    fake_db, state = harness
+    _set_settings(fake_db, unsure=unsure)
+    state["emails"] = [make_email(100)]
+    state["triage_map"] = {
+        (Config.IMAP_FOLDER, "100"): {"decision": "review",
+                                      "priority": "normal",
+                                      "reason": "Might be actionable"},
+    }
+    state["llm_actions"] = [
+        {"op": "add", "title": "Maybe", "source_uid": "100"}]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)[(Config.IMAP_FOLDER, "100")]
+    assert recorded["decision"] == expected_decision
+    assert recorded["priority"] == expected_priority
+    if expected_decision == "track":
+        assert state["reconcile_calls"]  # tracked email goes to reconcile
+    else:
+        assert state["reconcile_calls"] == []
+
+
+def test_always_rule_wins_over_never_and_supports_pipe(harness):
+    fake_db, state = harness
+    _set_settings(fake_db,
+                  always=["boss@x | invoice"],
+                  never=["boss@x"])
+    state["emails"] = [
+        # Matches always (sender AND subject) and never -> always wins.
+        make_email(1, sender="Boss <boss@x>", subject="Invoice #7"),
+        # Matches never only.
+        make_email(2, sender="Boss <boss@x>", subject="Lunch Friday?"),
+    ]
+    state["llm_actions"] = [
+        {"op": "add", "title": "Pay invoice", "source_uid": "1"}]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    invoice = recorded[(Config.IMAP_FOLDER, "1")]
+    assert invoice["decision"] == "track"
+    assert invoice["reason"] == "Matched your rule: boss@x | invoice"
+    lunch = recorded[(Config.IMAP_FOLDER, "2")]
+    assert lunch["decision"] == "skip"
+    assert lunch["reason"] == "Matched your rule: boss@x"
+    # The never-rule email never reaches the LLM. The always-rule email
+    # does (for its priority only) -- and nothing else.
+    (call,) = state["triage_calls"]
+    assert [e["uid"] for e in call["emails"]] == ["1"]
+
+
+def test_always_rule_llm_priority_used_but_cannot_skip(harness):
+    fake_db, state = harness
+    _set_settings(fake_db, always=["alerts@x"])
+    state["emails"] = [
+        make_email(1, sender="Alerts <alerts@x>", subject="Disk almost full")]
+    # The LLM would skip it (but at high priority) -- the rule forces track
+    # and only the priority is taken from the LLM.
+    state["triage_map"] = {
+        (Config.IMAP_FOLDER, "1"): {"decision": "skip", "priority": "high",
+                                    "reason": "Just a warning"},
+    }
+    # Reconcile ignores the forced-track email entirely...
+    state["llm_actions"] = []
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)[(Config.IMAP_FOLDER, "1")]
+    assert recorded["decision"] == "track"
+    assert recorded["priority"] == "high"
+    assert recorded["reason"] == "Matched your rule: alerts@x"
+    # ...so the worker synthesizes an add with the subject as title.
+    (action,) = _applied_actions(fake_db)
+    assert action["op"] == "add"
+    assert action["title"] == "Disk almost full"
+    assert action["priority"] == "high"
+    assert action["source_uid"] == "1"
+
+
+def test_always_rule_bad_none_still_ends_as_add(harness):
+    """An always-rule email whose reconcile answer is a none matching
+    no active item must still end as add/update -- the always guarantee
+    beats the demote-to-review rule."""
+    fake_db, state = harness
+    _set_settings(fake_db, always=["alerts@x"])
+    state["emails"] = [
+        make_email(1, sender="Alerts <alerts@x>", subject="Disk almost full")]
+    state["llm_actions"] = [
+        {"op": "none", "source_uid": "1", "item_id": 999,
+         "reason": "Nothing to do"}]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)[(Config.IMAP_FOLDER, "1")]
+    assert recorded["decision"] == "track"
+    (action,) = _applied_actions(fake_db)
+    assert action["op"] == "add"
+    assert action["title"] == "Disk almost full"
+
+
+def test_tracked_email_dropped_by_reconcile_becomes_review(harness):
+    fake_db, state = harness
+    state["emails"] = [make_email(100), make_email(101)]
+    # Both tracked by triage (harness default); reconcile only acts on one.
+    state["llm_actions"] = [
+        {"op": "add", "title": "Task", "source_uid": "100"}]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[(Config.IMAP_FOLDER, "100")]["decision"] == "track"
+    dropped = recorded[(Config.IMAP_FOLDER, "101")]
+    assert dropped["decision"] == "review"
+    assert dropped["reason"] == "The LLM gave no action"
+    # Still recorded processed: not stranded below the watermark.
+    assert (ALICE, Config.IMAP_FOLDER, "101") in fake_db.processed
+
+
+def test_none_without_matching_active_item_demotes_to_review(harness):
+    fake_db, state = harness
+    state["emails"] = [make_email(100)]
+    state["llm_actions"] = [
+        {"op": "none", "source_uid": "100", "item_id": 999,
+         "reason": "Nothing new here"}]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)[(Config.IMAP_FOLDER, "100")]
+    assert recorded["decision"] == "review"
+    assert recorded["reason"] == "Nothing new here"
+    assert _applied_actions(fake_db) == []
+
+
+def test_none_matching_active_item_stays_tracked(harness):
+    fake_db, state = harness
+    state["emails"] = [make_email(100)]
+    state["llm_actions"] = [
+        {"op": "none", "source_uid": "100", "item_id": 11,
+         "reason": "Same alert still tracked"}]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)[(Config.IMAP_FOLDER, "100")]
+    assert recorded["decision"] == "track"
+    (action,) = _applied_actions(fake_db)
+    assert action["op"] == "none"
+
+
+def test_resolved_alert_completes_its_item(harness):
+    fake_db, state = harness
+    state["emails"] = [
+        make_email(100, subject="RESOLVED: Disk full on web-01")]
+    state["llm_actions"] = [
+        {"op": "complete", "item_id": 11, "source_uid": "100"}]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)[(Config.IMAP_FOLDER, "100")]
+    assert recorded["decision"] == "track"
+    (action,) = _applied_actions(fake_db)
+    assert action["op"] == "complete"
+    assert action["item_id"] == 11
+
+
+def test_critical_alert_recorded_high_priority(harness):
+    fake_db, state = harness
+    _set_settings(fake_db, alerts="critical", folders=["Alert"])
+    state["emails"] = [
+        make_email(100, folder="Alert", subject="CRITICAL: payments down")]
+    state["triage_map"] = {
+        ("Alert", "100"): {"decision": "track", "priority": "high",
+                           "reason": "Critical alert: payments down"},
+    }
+    state["llm_actions"] = [
+        {"op": "add", "title": "Payments down", "source_folder": "Alert",
+         "source_uid": "100", "priority": "high"}]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)[("Alert", "100")]
+    assert recorded["decision"] == "track"
+    assert recorded["priority"] == "high"
+    (action,) = _applied_actions(fake_db)
+    assert action["priority"] == "high"
+    # The critical-only alert guidance reached the triage prompt.
+    (call,) = state["triage_calls"]
+    assert call["settings"].alerts == "critical"
+
+
+def test_examples_instructions_and_titles_reach_triage(harness):
+    fake_db, state = harness
+    _set_settings(fake_db, instructions="Flag school mail")
+    fake_db.examples = [
+        {"sender": "News <n@x>", "subject": "Digest", "decision": "skip"}]
+    state["emails"] = [make_email(100)]
+
+    worker.run_once()
+
+    (call,) = state["triage_calls"]
+    assert call["examples"] == fake_db.examples
+    assert call["settings"].instructions == "Flag school mail"
+    assert call["active_titles"] == ["Alice item"]  # only this user's items
