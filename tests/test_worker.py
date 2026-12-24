@@ -1358,7 +1358,7 @@ def test_reconcile_prompt_examples_pass_the_validator():
     assert decisions[("INBOX", "101")]["decision"] == "track"
     assert decisions[("Alert", "201")]["decision"] == "track"
     assert decisions[("Alert", "202")]["decision"] == "track"  # repeat
-    # The fired+resolved pair (203 related to 204) is stored skip.
+    # The fired+resolved pair (204 resolves the earlier 203) is skip.
     assert decisions[("Alert", "203")]["decision"] == "skip"
     assert decisions[("Alert", "204")]["decision"] == "skip"
     assert decisions[("Alert", "204")]["reason"] == "Fired and resolved"
@@ -1753,13 +1753,258 @@ def test_resolved_naming_a_multi_update_is_review(harness):
             if a["op"] == "complete"] == []
 
 
+# --- Item closed within the chunk ---------------------------------------------
+
+@pytest.mark.parametrize("always", [False, True])
+def test_none_before_closer_fine_and_refire_after_gets_new_item(harness, always):
+    """Item 11 is active. 1: none (item 11); 2: complete 11; 3: none
+    (item 11). Email 1 is before the closing email, so its none still
+    covers it; email 3 is after it -- the alert is firing again, so it
+    gets a new item from its subject at its triage priority."""
+    fake_db, state = harness
+    settings = {}
+    if always:
+        settings["always"] = ["mon@x"]
+    _set_settings(fake_db, **settings)
+    sender = "Mon <mon@x>" if always else "Mon <m@x>"
+    state["emails"] = [
+        make_email(1, sender=sender, subject="FIRING: disk full"),
+        make_email(2, sender=sender, subject="RESOLVED: disk full"),
+        make_email(3, sender=sender, subject="FIRING: disk full"),
+    ]
+    state["triage_map"] = {
+        (Config.IMAP_FOLDER, "3"): {"decision": "track", "priority": "high",
+                                    "reason": "Firing again"}}
+    state["llm_actions"] = [
+        {"op": "none", "item_id": 11, "source_uid": "1",
+         "reason": "Same alert still tracked"},
+        {"op": "complete", "item_id": 11, "source_uid": "2"},
+        {"op": "none", "item_id": 11, "source_uid": "3",
+         "reason": "Alert firing again"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    for uid in ("1", "2", "3"):
+        assert recorded[(Config.IMAP_FOLDER, uid)]["decision"] == "track"
+    completes = [a for a in _applied_actions(fake_db) if a["op"] == "complete"]
+    assert [(a["item_id"], a["source_uid"]) for a in completes] == [(11, "2")]
+    adds = [a for a in _applied_actions(fake_db) if a["op"] == "add"]
+    assert len(adds) == 1
+    # The new item came from email 3: subject as title, triage priority.
+    assert adds[0]["source_uid"] == "3"
+    assert adds[0]["title"] == "FIRING: disk full"
+    assert adds[0]["priority"] == "high"
+    assert adds[0]["source_subject"] == "FIRING: disk full"
+
+
+@pytest.mark.parametrize("always", [False, True])
+def test_repeat_after_converted_complete_refires(harness, always):
+    """1 updates item 11; 2 resolves it (none -> complete sourced at
+    2); 3 repeats 1. Email 3 relies on item 11 through email 1's
+    update, but item 11 closed at email 2 -- email 3 is firing again
+    and gets a new item from its subject."""
+    fake_db, state = harness
+    settings = {}
+    if always:
+        settings["always"] = ["mon@x"]
+    _set_settings(fake_db, **settings)
+    sender = "Mon <mon@x>" if always else "Mon <m@x>"
+    state["emails"] = [
+        make_email(1, sender=sender, subject="Disk at 95%"),
+        make_email(2, sender=sender, subject="RESOLVED: disk back to 40%"),
+        make_email(3, sender=sender, subject="FIRING: disk at 99%"),
+    ]
+    state["triage_map"] = {
+        (Config.IMAP_FOLDER, "3"): {"decision": "track", "priority": "low",
+                                    "reason": "Firing again"}}
+    state["llm_actions"] = [
+        {"op": "update", "item_id": 11, "priority": "high", "source_uid": "1"},
+        {"op": "none", "source_uid": "2", "related_uid": "1",
+         "related_outcome": "resolved", "reason": "Back to normal"},
+        {"op": "none", "source_uid": "3", "related_uid": "1",
+         "related_outcome": "repeat", "reason": "Firing again"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    for uid in ("1", "2", "3"):
+        assert recorded[(Config.IMAP_FOLDER, uid)]["decision"] == "track"
+    completes = [a for a in _applied_actions(fake_db) if a["op"] == "complete"]
+    assert [(a["item_id"], a["source_uid"]) for a in completes] == [(11, "2")]
+    adds = [a for a in _applied_actions(fake_db) if a["op"] == "add"]
+    assert len(adds) == 1
+    assert adds[0]["source_uid"] == "3"
+    assert adds[0]["title"] == "FIRING: disk at 99%"
+    assert adds[0]["priority"] == "low"
+
+
+def test_later_none_shares_the_refire_item(harness):
+    """Case (a) plus a fourth none for the closed item: email 4 shares
+    email 3's new item instead of creating another one."""
+    fake_db, state = harness
+    state["emails"] = [
+        make_email(1, subject="FIRING: disk full"),
+        make_email(2, subject="RESOLVED: disk full"),
+        make_email(3, subject="FIRING: disk full"),
+        make_email(4, subject="FIRING: disk full"),
+    ]
+    state["llm_actions"] = [
+        {"op": "none", "item_id": 11, "source_uid": "1",
+         "reason": "Same alert still tracked"},
+        {"op": "complete", "item_id": 11, "source_uid": "2"},
+        {"op": "none", "item_id": 11, "source_uid": "3",
+         "reason": "Alert firing again"},
+        {"op": "none", "item_id": 11, "source_uid": "4",
+         "reason": "Alert still firing"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    for uid in ("1", "2", "3", "4"):
+        assert recorded[(Config.IMAP_FOLDER, uid)]["decision"] == "track"
+    adds = [a for a in _applied_actions(fake_db) if a["op"] == "add"]
+    assert len(adds) == 1
+    assert adds[0]["source_uid"] == "3"
+    # Email 4's none now points at the email holding the shared item.
+    (none4,) = [a for a in _applied_actions(fake_db)
+                if a["op"] == "none" and a.get("source_uid") == "4"]
+    assert none4["related_uid"] == "3"
+    assert none4["related_folder"] == Config.IMAP_FOLDER
+
+
+def test_repeat_of_refire_email_shares_its_item(harness):
+    """Case (b) plus email 4 repeating email 3 (not email 1): at
+    repeat-validation time email 3 had no add yet, but once email 3
+    gets the re-fire item, email 4 shares it and stays track."""
+    fake_db, state = harness
+    state["emails"] = [
+        make_email(1, subject="Disk at 95%"),
+        make_email(2, subject="RESOLVED: disk back to 40%"),
+        make_email(3, subject="FIRING: disk at 99%"),
+        make_email(4, subject="FIRING: disk at 98%"),
+    ]
+    state["llm_actions"] = [
+        {"op": "update", "item_id": 11, "priority": "high", "source_uid": "1"},
+        {"op": "none", "source_uid": "2", "related_uid": "1",
+         "related_outcome": "resolved", "reason": "Back to normal"},
+        {"op": "none", "source_uid": "3", "related_uid": "1",
+         "related_outcome": "repeat", "reason": "Firing again"},
+        {"op": "none", "source_uid": "4", "related_uid": "3",
+         "related_outcome": "repeat", "reason": "Same firing"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    for uid in ("1", "2", "3", "4"):
+        assert recorded[(Config.IMAP_FOLDER, uid)]["decision"] == "track"
+    adds = [a for a in _applied_actions(fake_db) if a["op"] == "add"]
+    assert len(adds) == 1
+    assert adds[0]["source_uid"] == "3"
+
+
+def test_none_relying_on_sourceless_closer_is_review(harness):
+    """Email 1's none matches item 11, but item 11 is closed by a
+    sourceless complete whose position in the chunk is unknowable:
+    email 1 is recorded review."""
+    fake_db, state = harness
+    state["emails"] = [make_email(1), make_email(2)]
+    state["llm_actions"] = [
+        {"op": "none", "item_id": 11, "source_uid": "1",
+         "reason": "Same alert still tracked"},
+        {"op": "complete", "item_id": 11},  # no source named
+        {"op": "add", "title": "Other task", "source_uid": "2"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[(Config.IMAP_FOLDER, "1")]["decision"] == "review"
+    assert recorded[(Config.IMAP_FOLDER, "2")]["decision"] == "track"
+    completes = [a for a in _applied_actions(fake_db) if a["op"] == "complete"]
+    assert len(completes) == 1
+    assert completes[0]["item_id"] == 11
+    assert "source_uid" not in completes[0]
+
+
+# --- Resolved none naming a later email ---------------------------------------
+
+@pytest.mark.parametrize("always", [False, True])
+def test_resolved_naming_a_later_email_is_ignored(harness, always):
+    """Email 1 'resolves' email 2, but email 2 comes after email 1:
+    an alert cannot resolve before it fires. The relation is ignored
+    -- email 1 is skip (resolved, no item) and email 2 keeps its add."""
+    fake_db, state = harness
+    settings = {}
+    if always:
+        settings["always"] = ["mon@x"]
+    _set_settings(fake_db, **settings)
+    sender = "Mon <mon@x>" if always else "Mon <m@x>"
+    state["emails"] = [
+        make_email(1, sender=sender, subject="RESOLVED: disk full"),
+        make_email(2, sender=sender, subject="FIRING: disk full"),
+    ]
+    state["llm_actions"] = [
+        {"op": "none", "source_uid": "1", "related_uid": "2",
+         "related_outcome": "resolved", "reason": "Disk alert resolved"},
+        {"op": "add", "title": "Disk full", "priority": "high",
+         "source_uid": "2"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[(Config.IMAP_FOLDER, "1")]["decision"] == "skip"
+    assert recorded[(Config.IMAP_FOLDER, "1")]["reason"] == "Disk alert resolved"
+    assert recorded[(Config.IMAP_FOLDER, "2")]["decision"] == "track"
+    adds = [a for a in _applied_actions(fake_db) if a["op"] == "add"]
+    assert len(adds) == 1
+    assert adds[0]["source_uid"] == "2"
+    # The relation was dropped from the kept none.
+    (none1,) = [a for a in _applied_actions(fake_db)
+                if a["op"] == "none" and a.get("source_uid") == "1"]
+    assert "related_uid" not in none1
+    assert "related_outcome" not in none1
+
+
+def test_resolved_naming_a_later_update_email_is_ignored(harness):
+    """Same reversal, but the later email updates an item: no complete
+    is synthesized from the earlier 'resolution'."""
+    fake_db, state = harness
+    state["emails"] = [
+        make_email(1, subject="RESOLVED: disk back to 40%"),
+        make_email(2, subject="Disk at 95%"),
+    ]
+    state["llm_actions"] = [
+        {"op": "none", "source_uid": "1", "related_uid": "2",
+         "related_outcome": "resolved", "reason": "Back to normal"},
+        {"op": "update", "item_id": 11, "priority": "high", "source_uid": "2"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[(Config.IMAP_FOLDER, "1")]["decision"] == "skip"
+    assert recorded[(Config.IMAP_FOLDER, "2")]["decision"] == "track"
+    assert [a for a in _applied_actions(fake_db)
+            if a["op"] == "complete"] == []
+    updates = [a for a in _applied_actions(fake_db) if a["op"] == "update"]
+    assert len(updates) == 1
+
+
 # --- Randomized invariant -----------------------------------------------------
 
 def test_validator_randomized_invariant_holds():
     """Random action lists over random chunks: the validator must never
     crash, every email must end with a decision, and any email stored
     "track" must be spoken for by a kept action (named add/update/
-    cancel/complete, a valid none, or a none related to a kept
+    cancel/complete, a valid none whose anchors are visible at its
+    position -- an item closed in this chunk does not count for
+    emails after the closing one -- or a none related to a kept
     add/update)."""
     import random
 
@@ -1810,6 +2055,22 @@ def test_validator_randomized_invariant_holds():
                 if items and rng.random() < 0.3:
                     action["title"] = rng.choice(items)["title"]
             actions.append(action)
+        # Deliberately plant a closure pattern (a complete of an
+        # active item at an earlier email, a none relying on that
+        # item at a later one) so the in-chunk visibility rule is
+        # exercised; half the time the closer is sourceless.
+        if items and n >= 2 and rng.random() < 0.5:
+            ci, ei = sorted(rng.sample(range(n), 2))
+            closer = {"op": "complete", "item_id": items[0]["id"]}
+            if rng.random() < 0.5:
+                closer["source_folder"] = tracked[ci]["folder"]
+                closer["source_uid"] = str(tracked[ci]["uid"])
+            actions.append(closer)
+            actions.append({
+                "op": "none", "item_id": items[0]["id"],
+                "source_folder": tracked[ei]["folder"],
+                "source_uid": str(tracked[ei]["uid"]),
+                "reason": "still firing"})
 
         kept = worker._validate_reconcile_actions(
             actions, tracked, items, always_keys, decisions)
@@ -1822,19 +2083,51 @@ def test_validator_randomized_invariant_holds():
             assert decision.get("reason") is not None
 
         # Recompute the invariant independently from the kept actions.
-        named, add_or_update = set(), set()
+        # Visibility mirrors phase 5: an item closed by a kept
+        # complete/cancel in this chunk counts only for emails at or
+        # before the closing email's position; an item closed only by
+        # a sourceless closer counts for nobody.
+        position_of = {worker._email_key(e): i
+                       for i, e in enumerate(tracked)}
+        named, add_sources = set(), set()
+        updates_by_rel = {}
+        closing_pos = {}
+        closing_unknown = set()
         for a in kept:
             op = str(a.get("op") or "").strip().lower()
+            src = None
             if a.get("source_folder") and a.get("source_uid") is not None:
                 src = (str(a["source_folder"]), str(a["source_uid"]))
-                if op in ("add", "update", "cancel", "complete"):
-                    named.add(src)
-                    if op in ("add", "update"):
-                        add_or_update.add(src)
+            if src is not None and op in ("add", "update", "cancel", "complete"):
+                named.add(src)
                 if op == "add":
+                    add_sources.add(src)
                     assert src in tracked_set, (trial, a)
+                if op == "update":
+                    updates_by_rel.setdefault(src, set()).add(
+                        worker._normalize_item_id(a.get("item_id")))
+            if op in ("complete", "cancel"):
+                iid = worker._normalize_item_id(a.get("item_id"))
+                if iid is not None:
+                    if src is not None and src in position_of:
+                        p = position_of[src]
+                        if iid not in closing_pos or p < closing_pos[iid]:
+                            closing_pos[iid] = p
+                    else:
+                        closing_unknown.add(iid)
+        closing_unknown -= set(closing_pos)
+
+        def _visible(iid, pos):
+            if iid in closing_pos:
+                return pos <= closing_pos[iid]
+            return iid not in closing_unknown
+
         active_ids = {worker._normalize_item_id(i["id"]) for i in items}
-        active_titles = {i["title"].strip().lower() for i in items}
+        ids_by_title = {}
+        for i in items:
+            ids_by_title.setdefault(
+                i["title"].strip().lower(), set()).add(
+                    worker._normalize_item_id(i["id"]))
         valid_none = set()
         for a in kept:
             if str(a.get("op") or "").strip().lower() != "none":
@@ -1842,23 +2135,35 @@ def test_validator_randomized_invariant_holds():
             if not a.get("source_folder") or a.get("source_uid") is None:
                 continue
             src = (str(a["source_folder"]), str(a["source_uid"]))
-            if worker._none_matches_active(a, active_ids, active_titles):
+            if src not in position_of:
+                continue
+            rel = None
+            rel_uid = a.get("related_uid")
+            if rel_uid is not None and str(rel_uid).strip() != "":
+                rel_folder = a.get("related_folder")
+                if isinstance(rel_folder, str) and rel_folder.strip():
+                    rel = (rel_folder.strip(), str(rel_uid))
+                else:
+                    candidates = [
+                        worker._email_key(e) for e in tracked
+                        if str(e["uid"]) == str(rel_uid)]
+                    if len(candidates) == 1:
+                        rel = candidates[0]
+            if rel is not None and rel != src and rel in tracked_set \
+                    and rel in add_sources:
                 valid_none.add(src)
                 continue
-            rel_uid = a.get("related_uid")
-            if rel_uid is None:
-                continue
-            rel_folder = a.get("related_folder")
-            if rel_folder:
-                rel = (str(rel_folder), str(rel_uid))
-                if rel in add_or_update:
-                    valid_none.add(src)
-            else:
-                candidates = [
-                    worker._email_key(e) for e in tracked
-                    if str(e["uid"]) == str(rel_uid)]
-                if len(candidates) == 1 and candidates[0] in add_or_update:
-                    valid_none.add(src)
+            anchors = set()
+            named_id = worker._normalize_item_id(a.get("item_id"))
+            if named_id is not None:
+                if named_id in active_ids:
+                    anchors.add(named_id)
+            elif isinstance(a.get("title"), str) and a["title"].strip():
+                anchors |= ids_by_title.get(a["title"].strip().lower(), set())
+            if rel is not None and rel != src and rel in tracked_set:
+                anchors |= updates_by_rel.get(rel, set())
+            if any(_visible(iid, position_of[src]) for iid in anchors):
+                valid_none.add(src)
         for key in tracked_set:
             if decisions[key]["decision"] == "track":
                 assert key in named or key in valid_none, (
