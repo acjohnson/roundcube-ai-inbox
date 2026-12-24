@@ -109,6 +109,9 @@ Rules:
     skip ("Fired and resolved") and creates no item.
   * It resolves an alert/problem with no tracked item that did not fire in
     this batch: include "related_outcome": "resolved" and no related_*.
+  * If an alert fires again AFTER it resolved in this batch, THAT email
+    needs an "add" of its own (the earlier pair cancels out); later repeats
+    of the new firing point at that add with "related_outcome": "repeat".
 - Never invent an "item_id". If the item does not exist yet, use the
   related_* forms above instead of update/complete.
 - Only track actionable items (appointments, deadlines, tasks, follow-ups).
@@ -375,7 +378,13 @@ def _llm_post(system_prompt, user_prompt):
             resp.raise_for_status()
             data = resp.json()
             choice = data["choices"][0]
-            return (choice["message"]["content"].strip(),
+            # Reasoning models can return content null (notably with
+            # finish_reason "length"): treat as "" so the length
+            # handling applies; with any other finish_reason the empty
+            # content then fails JSON parsing as LLMResponseError.
+            message = choice.get("message") or {}
+            content = message.get("content") or ""
+            return (str(content).strip(),
                     choice.get("finish_reason") or "stop")
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
                 requests.exceptions.HTTPError) as e:

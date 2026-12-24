@@ -607,17 +607,30 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
       email is NOT given a synthesized add (the stray action may be
       its), it is recorded as review instead.
     - a none may instead point at another email in the chunk
-      (related_folder/related_uid): "repeat" requires that email to have
-      a kept add or update, else review; "resolved" pairs the two emails
-      as skip ("Fired and resolved", adds for the firing email are
-      suppressed) -- also for always-rule emails. A "resolved" none with
-      no related email means the alert has no item: skip, except for
-      always-rule emails (stay tracked).
+      (related_folder/related_uid), settled in chunk order:
+      * "repeat" requires that email to have a kept add or update, else
+        review. Repeats of a firing email that a later email resolved:
+        before the resolving email they share its fate (skip, "Fired
+        and resolved"); after it, the alert is firing again, so the
+        suppressed add is moved to the repeat email and further repeats
+        point at it.
+      * "resolved" naming an email with a kept add pairs the two as
+        skip ("Fired and resolved", add suppressed) -- also for
+        always-rule emails. Naming an email with exactly one kept
+        update instead completes that item (sourced at the resolving
+        email; both stay tracked); with several updated items the
+        resolving email is review. With no related email the alert has
+        no item: skip with the reason -- for always rules too.
     - every tracked email ends covered, synthesized (always rules), or
-      demoted to review in ``decisions`` with a reason.
+      demoted to review in ``decisions`` with a reason. A final check
+      enforces: any email still stored "track" must be named by a kept
+      add/update/cancel/complete, a kept none matching an active item,
+      or a kept none whose related email has a kept add/update --
+      otherwise it becomes review ("The LLM gave no action").
     """
     tracked_keys = [_email_key(e) for e in tracked_emails]
     tracked_set = set(tracked_keys)
+    position = {key: i for i, key in enumerate(tracked_keys)}
     by_uid = {}
     for key in tracked_keys:
         by_uid.setdefault(key[1], []).append(key)
@@ -633,17 +646,27 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
     kept = []
     covered = set()
     add_keys = set()
-    update_keys = set()
+    updates_by_key = {}   # tracked key -> [(stamped action, item_id), ...]
     demoted = {}
     sourceless = []       # kept update/cancel/complete without a tracked source
     deferred_nones = []   # (action, key, related_key)
     pair_skip = set()     # keys stored skip as "Fired and resolved"
+    pairs = {}            # firing key -> [resolving keys]
     skip_resolved = {}    # key -> reason (resolved alert, no item)
+    converted_items = set()  # item_ids already completed by a conversion
+    alias = {}            # firing key -> key its add was moved to
 
     def _stamp(action, key):
         action = dict(action)
         action["source_folder"], action["source_uid"] = key[0], key[1]
         return action
+
+    def _source_of(action):
+        folder = action.get("source_folder")
+        uid = action.get("source_uid")
+        if not isinstance(folder, str) or not folder.strip() or uid is None:
+            return None
+        return (folder.strip(), str(uid))
 
     # Phase 1: adds and item operations; collect nones for phase 2.
     for action in actions or []:
@@ -692,54 +715,171 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
             action = _stamp(action, key)
             covered.add(key)
             if op == "update":
-                update_keys.add(key)
+                updates_by_key.setdefault(key, []).append((action, item_id))
                 if _valid_priority(action.get("priority"), None) is None:
                     action["priority"] = decisions[key].get("priority", "normal")
         else:
             sourceless.append(action)
         kept.append(action)
 
-    # Phase 2: none actions (validity may depend on other emails' adds).
+    def _related_of(related_key, key):
+        """Usable related tracked key for a none from ``key``, or None."""
+        if related_key is None or related_key == key or related_key not in tracked_set:
+            return None
+        return related_key
+
+    def _outcome_of(action):
+        return str(action.get("related_outcome") or "").strip().lower()
+
+    def _reason_of(action):
+        return str(action.get("reason") or "").strip()
+
+    def _move_adds(firing_key, new_key):
+        """Move a paired firing email's kept adds to a re-firing email."""
+        moved = False
+        for kept_action in kept:
+            if str(kept_action.get("op") or "").strip().lower() == "add" \
+                    and _source_of(kept_action) == firing_key:
+                kept_action["source_folder"] = new_key[0]
+                kept_action["source_uid"] = new_key[1]
+                kept_action["source_subject"] = (
+                    email_by_key[new_key].get("subject") or "")
+                moved = True
+        if not moved:
+            return False
+        add_keys.discard(firing_key)
+        add_keys.add(new_key)
+        alias[firing_key] = new_key
+        # Point any further repeats at the email now holding the add.
+        last_resolver_pos = max(position[r] for r in pairs.get(firing_key, []))
+        for candidate in kept:
+            if str(candidate.get("op") or "").strip().lower() != "none":
+                continue
+            src = _source_of(candidate)
+            if src is None or src == new_key or src not in position:
+                continue
+            if _action_related_key(candidate, by_uid) == firing_key \
+                    and position[src] > last_resolver_pos:
+                candidate["related_folder"] = new_key[0]
+                candidate["related_uid"] = new_key[1]
+        for cand_action, cand_key, _rk in deferred_nones:
+            if cand_key == new_key or position.get(cand_key, -1) <= last_resolver_pos:
+                continue
+            if _action_related_key(cand_action, by_uid) == firing_key:
+                cand_action["related_folder"] = new_key[0]
+                cand_action["related_uid"] = new_key[1]
+        log.info("Alert fired again at uid=%s folder=%r after resolving; "
+                 "moved the suppressed add from uid=%s folder=%r to it",
+                 new_key[1], new_key[0], firing_key[1], firing_key[0])
+        return True
+
+
+    # Phase 2a: "resolved" nones -- settle resolved pairs first.
     for action, key, related_key in deferred_nones:
-        outcome = str(action.get("related_outcome") or "").strip().lower()
-        reason = str(action.get("reason") or "").strip()
-        related = (
-            related_key
-            if related_key is not None and related_key != key
-            and related_key in tracked_set
-            else None
-        )
-        if outcome == "resolved" and related is not None:
-            # Fired and resolved within this chunk: no item. Both emails
-            # are stored skip (also for always rules); any add for the
-            # firing email is suppressed in phase 4.
+        if _outcome_of(action) != "resolved":
+            continue
+        related = _related_of(related_key, key)
+        reason = _reason_of(action)
+        if related is None:
+            # Alert resolved, no item anywhere: skip (always rules too).
+            covered.add(key)
+            kept.append(_stamp(action, key))
+            skip_resolved[key] = reason or "Alert resolved"
+            continue
+        if related in add_keys:
+            # Fired and resolved within this chunk: no item. Both are
+            # stored skip (also for always rules); the firing email's
+            # adds are suppressed in phase 4 -- unless a later repeat
+            # re-fires the alert and the add is moved to it (phase 2b).
             pair_skip.add(key)
             pair_skip.add(related)
+            pairs.setdefault(related, []).append(key)
             covered.add(key)
             kept.append(_stamp(action, key))
-        elif outcome == "resolved":
-            # Resolves an alert with no tracked item: skip -- except an
-            # always-rule email, which stays tracked (covered by none).
-            covered.add(key)
-            kept.append(_stamp(action, key))
-            if key not in always_keys:
-                skip_resolved[key] = reason or "Alert resolved"
-        elif related is not None:
-            # Repeat of an alert another email in this chunk covers.
-            if related in add_keys or related in update_keys:
+        elif updates_by_key.get(related):
+            distinct = {iid for (_a, iid) in updates_by_key[related]}
+            if len(distinct) == 1:
+                # The related email updated one active item and this
+                # email resolves it: complete that item, sourced here.
+                # Both emails stay tracked (the update is kept too).
+                item_id = next(iter(distinct))
                 covered.add(key)
                 kept.append(_stamp(action, key))
+                if item_id not in converted_items:
+                    converted_items.add(item_id)
+                    kept.append({
+                        "op": "complete",
+                        "item_id": item_id,
+                        "source_folder": key[0],
+                        "source_uid": key[1],
+                    })
+                    log.info("uid=%s folder=%r resolves the item updated by "
+                             "uid=%s folder=%r; completing item_id=%s",
+                             key[1], key[0], related[1], related[0], item_id)
             else:
                 demoted[key] = reason or NO_ACTION_REASON
-                log.warning("uid=%s folder=%r: repeat none points at uid=%s "
-                            "folder=%r which has no kept add/update; "
-                            "recording as review", key[1], key[0],
-                            related[1], related[0])
-        elif _none_matches_active(action, active_ids, active_titles):
+                log.warning("uid=%s folder=%r resolves an alert whose email "
+                            "updated several items; recording as review",
+                            key[1], key[0])
+        else:
+            # Firing email has no kept add/update: still a fired+resolved
+            # pair within the chunk -- both skip, nothing to suppress.
+            pair_skip.add(key)
+            pair_skip.add(related)
+            pairs.setdefault(related, []).append(key)
+            covered.add(key)
+            kept.append(_stamp(action, key))
+
+    # Phase 2b: "repeat" nones (related given, outcome not resolved).
+    for action, key, related_key in deferred_nones:
+        related = _related_of(related_key, key)
+        if related is None or _outcome_of(action) == "resolved":
+            continue
+        if key in pair_skip:
+            continue  # already settled as skip by its own resolved none
+        reason = _reason_of(action)
+        # Follow the add if it was moved after this repeat's target fired
+        # again (see _move_adds below).
+        effective = related
+        while effective in alias:
+            effective = alias[effective]
+        if related in pairs:
+            last_resolver_pos = max(position[r] for r in pairs[related])
+            if position[key] < last_resolver_pos:
+                # Fired again before the resolution email: shares the
+                # pair's fate.
+                pair_skip.add(key)
+                covered.add(key)
+                kept.append(_stamp(action, key))
+                continue
+            if position[key] > last_resolver_pos and _move_adds(related, key):
+                covered.add(key)
+                kept.append(_stamp(action, key))
+                continue
+            # Nothing to move (no kept add): fall through to plain
+            # repeat validation, which will demote it to review.
+        if effective in add_keys or effective in updates_by_key:
             covered.add(key)
             kept.append(_stamp(action, key))
         else:
             demoted[key] = reason or NO_ACTION_REASON
+            log.warning("uid=%s folder=%r: repeat none points at uid=%s "
+                        "folder=%r which has no kept add/update; "
+                        "recording as review", key[1], key[0],
+                        related[1], related[0])
+
+    # Phase 2c: remaining nones (no related email, not resolved): they
+    # must match an active item, else the email is demoted to review.
+    for action, key, related_key in deferred_nones:
+        if _outcome_of(action) == "resolved" or _related_of(related_key, key) is not None:
+            continue
+        if key in pair_skip or key in covered:
+            continue
+        if _none_matches_active(action, active_ids, active_titles):
+            covered.add(key)
+            kept.append(_stamp(action, key))
+        else:
+            demoted[key] = _reason_of(action) or NO_ACTION_REASON
             log.warning("uid=%s folder=%r: reconcile said none but no matching "
                         "active item; recording as review", key[1], key[0])
 
@@ -754,22 +894,23 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
         covered.add(target)
         sourceless.remove(action)
         if str(action.get("op") or "").strip().lower() == "update":
-            update_keys.add(target)
+            updates_by_key.setdefault(target, []).append(
+                (action, _normalize_item_id(action.get("item_id"))))
             if _valid_priority(action.get("priority"), None) is None:
                 action["priority"] = decisions[target].get("priority", "normal")
         log.info("Attributed sourceless %s (item_id %r) to uid=%s folder=%r: "
                  "the only uncovered tracked email",
                  action.get("op"), action.get("item_id"), target[1], target[0])
 
-    # Phase 4: suppress adds for firing emails paired with a resolution,
-    # then settle every tracked email's stored decision.
+    # Phase 4: suppress adds for firing emails paired with a resolution
+    # (adds moved to a re-firing email now name that email, so they
+    # survive), then settle every tracked email's stored decision.
     if pair_skip:
         kept = [
             a for a in kept
             if not (
                 str(a.get("op") or "").strip().lower() == "add"
-                and (str(a.get("source_folder") or ""),
-                     str(a.get("source_uid") or "")) in pair_skip
+                and _source_of(a) in pair_skip
             )
         ]
     for key in tracked_keys:
@@ -828,6 +969,47 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
             }
             log.warning("uid=%s folder=%r was tracked but reconcile gave "
                         "it no action; recording as review", key[1], key[0])
+
+    # Phase 5: final invariant -- an email may only stay "track" when
+    # something kept actually speaks for it. Checked AFTER suppression
+    # and moves above, so no case can lose an email silently.
+    named = set()
+    add_or_update_named = set()
+    for kept_action in kept:
+        op = str(kept_action.get("op") or "").strip().lower()
+        src = _source_of(kept_action)
+        if src is None:
+            continue
+        if op in ("add", "update", "cancel", "complete"):
+            named.add(src)
+            if op in ("add", "update"):
+                add_or_update_named.add(src)
+    valid_none = set()
+    for kept_action in kept:
+        if str(kept_action.get("op") or "").strip().lower() != "none":
+            continue
+        src = _source_of(kept_action)
+        if src is None:
+            continue
+        if _none_matches_active(kept_action, active_ids, active_titles):
+            valid_none.add(src)
+            continue
+        rel = _action_related_key(kept_action, by_uid)
+        if rel is not None and rel in add_or_update_named:
+            valid_none.add(src)
+    for key in tracked_keys:
+        if decisions[key].get("decision") != "track":
+            continue
+        if key in named or key in valid_none:
+            continue
+        decisions[key] = {
+            "decision": "review",
+            "priority": decisions[key].get("priority", "normal"),
+            "reason": NO_ACTION_REASON,
+        }
+        log.warning("uid=%s folder=%r stays tracked but no kept action speaks "
+                    "for it (no add/update/cancel/complete naming it, no "
+                    "valid none); recording as review", key[1], key[0])
     return kept
 
 

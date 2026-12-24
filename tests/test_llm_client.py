@@ -391,3 +391,122 @@ def test_reconcile_single_email_length_reported_too_long(monkeypatch):
         [_email(7)], [], today=date(2026, 1, 15))
     assert actions == []
     assert too_long == {("INBOX", "7")}
+
+
+# --- Null content from reasoning models ---------------------------------------
+#
+# Some models return message.content = null (notably with
+# finish_reason "length"). _llm_post must treat that as "" so the
+# length handling applies instead of crashing on .strip().
+
+def _stub_response(payload):
+    class _Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return payload
+
+    return _Response()
+
+
+def _chat_payload(content_marker, finish_reason):
+    message = {} if content_marker is _MISSING else {"content": content_marker}
+    return {"choices": [{"message": message, "finish_reason": finish_reason}]}
+
+
+class _Missing:
+    pass
+
+
+_MISSING = _Missing()
+
+
+def _patch_transport(monkeypatch, payload):
+    monkeypatch.setattr(
+        llm_client.requests, "post",
+        lambda *a, **kw: _stub_response(payload))
+
+
+@pytest.mark.parametrize("marker", [None, _MISSING])
+def test_llm_post_null_or_missing_content_becomes_empty(monkeypatch, marker):
+    _patch_transport(monkeypatch, _chat_payload(marker, "length"))
+    content, finish_reason = llm_client._llm_post("system", "user")
+    assert content == ""
+    assert finish_reason == "length"
+
+
+def test_llm_post_content_still_returned_and_stripped(monkeypatch):
+    _patch_transport(monkeypatch, _chat_payload('  {"a": 1}  ', "stop"))
+    content, finish_reason = llm_client._llm_post("system", "user")
+    assert content == '{"a": 1}'
+    assert finish_reason == "stop"
+
+
+@pytest.mark.parametrize("marker", [None, _MISSING])
+def test_triage_null_content_length_single_email_undecided(monkeypatch, marker):
+    _patch_transport(monkeypatch, _chat_payload(marker, "length"))
+    assert llm_client.triage_emails([_email(7)]) == {}
+
+
+def test_triage_null_content_length_halves_and_succeeds(monkeypatch):
+    calls = []
+
+    def fake(request_url, **kwargs):
+        prompt = kwargs["json"]["messages"][1]["content"]
+        calls.append(prompt)
+        uids = _uids_in_prompt(prompt)
+        if len(uids) > 2:
+            return _stub_response(_chat_payload(None, "length"))
+        body = json.dumps([
+            {"folder": "INBOX", "uid": u, "decision": "track",
+             "priority": "normal", "reason": "r"} for u in uids])
+        return _stub_response(_chat_payload(body, "stop"))
+
+    monkeypatch.setattr(llm_client.requests, "post", fake)
+    decisions = llm_client.triage_emails([_email(i) for i in (1, 2, 3, 4)])
+    assert set(decisions) == {("INBOX", str(i)) for i in (1, 2, 3, 4)}
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("marker", [None, _MISSING])
+def test_reconcile_null_content_length_single_email_too_long(monkeypatch, marker):
+    _patch_transport(monkeypatch, _chat_payload(marker, "length"))
+    actions, too_long = llm_client.reconcile_actions(
+        [_email(7)], [], today=date(2026, 1, 15))
+    assert actions == []
+    assert too_long == {("INBOX", "7")}
+
+
+def test_reconcile_null_content_length_halves_and_succeeds(monkeypatch):
+    calls = []
+
+    def fake(request_url, **kwargs):
+        prompt = kwargs["json"]["messages"][1]["content"]
+        calls.append(prompt)
+        uids = _uids_in_prompt(prompt)
+        if len(uids) > 2:
+            return _stub_response(_chat_payload(None, "length"))
+        body = json.dumps([
+            {"op": "add", "title": f"T{u}", "priority": "normal",
+             "source_folder": "INBOX", "source_uid": u} for u in uids])
+        return _stub_response(_chat_payload(body, "stop"))
+
+    monkeypatch.setattr(llm_client.requests, "post", fake)
+    actions, too_long = llm_client.reconcile_actions(
+        [_email(i) for i in (1, 2, 3, 4)], [], today=date(2026, 1, 15))
+    assert too_long == set()
+    assert {a["source_uid"] for a in actions} == {"1", "2", "3", "4"}
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("finish_reason", ["stop", "content_filter", None])
+def test_empty_content_non_length_finish_reason_raises(monkeypatch, finish_reason):
+    """Null/empty content with a non-length finish_reason is a real
+    model failure: LLMResponseError (not a crash, not a silent pass)."""
+    _patch_transport(monkeypatch, _chat_payload(None, finish_reason))
+    with pytest.raises(LLMResponseError):
+        llm_client.triage_emails([_email(7)])
+    with pytest.raises(LLMResponseError):
+        llm_client.reconcile_actions(
+            [_email(7)], [], today=date(2026, 1, 15))

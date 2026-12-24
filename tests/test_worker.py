@@ -1511,7 +1511,10 @@ def test_resolved_alert_without_item_is_skip(harness):
     assert recorded["reason"] == "Disk alert resolved"
 
 
-def test_resolved_alert_without_item_always_rule_stays_tracked(harness):
+def test_resolved_alert_without_item_is_skip_even_for_always_rule(harness):
+    """A resolved-alert none with no item is stored skip with its
+    reason -- also for always-rule emails (an always rule must not
+    leave a resolved alert tracked-but-itemless)."""
     fake_db, state = harness
     _set_settings(fake_db, always=["alerts@x"])
     state["emails"] = [
@@ -1525,8 +1528,8 @@ def test_resolved_alert_without_item_always_rule_stays_tracked(harness):
     worker.run_once()
 
     recorded = _recorded_by_key(fake_db)[(Config.IMAP_FOLDER, "100")]
-    assert recorded["decision"] == "track"
-    # Covered by the none: no synthesized item for a resolved alert.
+    assert recorded["decision"] == "skip"
+    assert recorded["reason"] == "Disk alert resolved"
     assert [a["op"] for a in _applied_actions(fake_db)] == ["none"]
 
 
@@ -1616,3 +1619,247 @@ def test_failing_second_chunk_keeps_first_saved_and_watermark_safe(
     worker.run_once()
     assert fake_db.processed == {
         (ALICE, Config.IMAP_FOLDER, str(i)) for i in (1, 2, 3, 4)}
+
+
+# --- Fired / resolved / fired again -------------------------------------------
+
+@pytest.mark.parametrize("always", [False, True])
+def test_fired_resolved_fired_again_moves_the_add(harness, always):
+    """1 FIRING, 2 RESOLVED, 3 FIRING again (as a repeat none pointing
+    at 1): the pair (1, 2) is skip, and the suppressed add moves to
+    email 3 so the re-firing alert gets its item."""
+    fake_db, state = harness
+    settings = {"folders": ["Alert"]}
+    if always:
+        settings["always"] = ["alerts@x"]
+    _set_settings(fake_db, **settings)
+    sender = "Alerts <alerts@x>" if always else "Mon <m@x>"
+    state["emails"] = [
+        make_email(1, folder="Alert", sender=sender, subject="FIRING: disk full"),
+        make_email(2, folder="Alert", sender=sender, subject="RESOLVED: disk full"),
+        make_email(3, folder="Alert", sender=sender, subject="FIRING: disk full"),
+    ]
+    state["llm_actions"] = [
+        {"op": "add", "title": "Disk full", "priority": "high",
+         "source_folder": "Alert", "source_uid": "1"},
+        {"op": "none", "source_folder": "Alert", "source_uid": "2",
+         "related_folder": "Alert", "related_uid": "1",
+         "related_outcome": "resolved", "reason": "Disk freed"},
+        {"op": "none", "source_folder": "Alert", "source_uid": "3",
+         "related_folder": "Alert", "related_uid": "1",
+         "related_outcome": "repeat", "reason": "Firing again"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    for uid in ("1", "2"):
+        assert recorded[("Alert", uid)]["decision"] == "skip"
+        assert recorded[("Alert", uid)]["reason"] == "Fired and resolved"
+    assert recorded[("Alert", "3")]["decision"] == "track"
+    adds = [a for a in _applied_actions(fake_db) if a["op"] == "add"]
+    assert len(adds) == 1
+    # The suppressed add moved to the re-firing email, subject included.
+    assert adds[0]["source_folder"] == "Alert"
+    assert adds[0]["source_uid"] == "3"
+    assert adds[0]["source_subject"] == "FIRING: disk full"
+
+
+def test_fired_twice_then_resolved_all_skip(harness):
+    """1 FIRING (add), 2 FIRING (repeat -> 1), 3 RESOLVED (-> 1): the
+    repeat comes before the resolving email, so all three are skip."""
+    fake_db, state = harness
+    _set_settings(fake_db, folders=["Alert"])
+    state["emails"] = [
+        make_email(1, folder="Alert", subject="FIRING: disk full"),
+        make_email(2, folder="Alert", subject="FIRING: disk full"),
+        make_email(3, folder="Alert", subject="RESOLVED: disk full"),
+    ]
+    state["llm_actions"] = [
+        {"op": "add", "title": "Disk full", "priority": "high",
+         "source_folder": "Alert", "source_uid": "1"},
+        {"op": "none", "source_folder": "Alert", "source_uid": "2",
+         "related_folder": "Alert", "related_uid": "1",
+         "related_outcome": "repeat", "reason": "Same alert"},
+        {"op": "none", "source_folder": "Alert", "source_uid": "3",
+         "related_folder": "Alert", "related_uid": "1",
+         "related_outcome": "resolved", "reason": "Freed"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    for uid in ("1", "2", "3"):
+        assert recorded[("Alert", uid)]["decision"] == "skip"
+        assert recorded[("Alert", uid)]["reason"] == "Fired and resolved"
+    assert [a for a in _applied_actions(fake_db) if a["op"] == "add"] == []
+
+
+# --- Resolved none naming an email with a kept update -------------------------
+
+@pytest.mark.parametrize("always", [False, True])
+def test_resolved_naming_an_update_becomes_complete(harness, always):
+    """Email 1 updates item 11; email 2 resolves it (none related to 1):
+    a complete of item 11 sourced at email 2, both emails track."""
+    fake_db, state = harness
+    settings = {}
+    if always:
+        settings["always"] = ["mon@x"]
+    _set_settings(fake_db, **settings)
+    sender = "Mon <mon@x>" if always else "Mon <m@x>"
+    state["emails"] = [
+        make_email(1, sender=sender, subject="Disk at 95%"),
+        make_email(2, sender=sender, subject="RESOLVED: disk back to 40%"),
+    ]
+    state["llm_actions"] = [
+        {"op": "update", "item_id": 11, "priority": "high", "source_uid": "1"},
+        {"op": "none", "source_uid": "2", "related_uid": "1",
+         "related_outcome": "resolved", "reason": "Back to normal"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[(Config.IMAP_FOLDER, "1")]["decision"] == "track"
+    assert recorded[(Config.IMAP_FOLDER, "2")]["decision"] == "track"
+    completes = [a for a in _applied_actions(fake_db) if a["op"] == "complete"]
+    assert len(completes) == 1
+    assert completes[0]["item_id"] == 11
+    assert completes[0]["source_uid"] == "2"
+    assert completes[0]["source_folder"] == Config.IMAP_FOLDER
+
+
+def test_resolved_naming_a_multi_update_is_review(harness):
+    """Email 1 updates two items; email 2's resolved none can't tell
+    which one it resolves, so email 2 is review (email 1 stays track)."""
+    fake_db, state = harness
+    fake_db.items.append(
+        {"id": 12, "user_id": ALICE, "title": "Second item",
+         "due_bucket": "other", "due_date": None})
+    state["emails"] = [make_email(1), make_email(2)]
+    state["llm_actions"] = [
+        {"op": "update", "item_id": 11, "source_uid": "1"},
+        {"op": "update", "item_id": 12, "source_uid": "1"},
+        {"op": "none", "source_uid": "2", "related_uid": "1",
+         "related_outcome": "resolved", "reason": "All clear"},
+    ]
+
+    worker.run_once()
+
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[(Config.IMAP_FOLDER, "1")]["decision"] == "track"
+    assert recorded[(Config.IMAP_FOLDER, "2")]["decision"] == "review"
+    assert [a for a in _applied_actions(fake_db)
+            if a["op"] == "complete"] == []
+
+
+# --- Randomized invariant -----------------------------------------------------
+
+def test_validator_randomized_invariant_holds():
+    """Random action lists over random chunks: the validator must never
+    crash, every email must end with a decision, and any email stored
+    "track" must be spoken for by a kept action (named add/update/
+    cancel/complete, a valid none, or a none related to a kept
+    add/update)."""
+    import random
+
+    rng = random.Random(20261223)
+    folders = ["INBOX", "Alert"]
+    for trial in range(300):
+        n = rng.randint(1, 5)
+        tracked = [
+            make_email(100 + i, folder=rng.choice(folders), subject=f"S{i}")
+            for i in range(n)
+        ]
+        items = [
+            {"id": 10 + j, "title": f"Item {j}", "due_bucket": "other",
+             "due_date": None, "priority": "normal", "source_subject": "x"}
+            for j in range(rng.randint(0, 3))
+        ]
+        always_keys = {
+            worker._email_key(e) for e in tracked if rng.random() < 0.25}
+        decisions = {
+            worker._email_key(e): {"decision": "track", "priority": "normal",
+                                   "reason": "r"}
+            for e in tracked
+        }
+        actions = []
+        for _ in range(rng.randint(0, 8)):
+            op = rng.choice(["add", "update", "cancel", "complete", "none"])
+            action = {"op": op}
+            if rng.random() < 0.85:
+                target = rng.choice(tracked)
+                action["source_uid"] = str(target["uid"])
+                if rng.random() < 0.85:
+                    action["source_folder"] = target["folder"]
+            if op in ("update", "cancel", "complete", "none") \
+                    and rng.random() < 0.8:
+                action["item_id"] = rng.choice([10, 11, 12, 999, None])
+            if op == "add":
+                action["title"] = "T"
+            if op == "none":
+                if rng.random() < 0.6:
+                    rel = rng.choice(tracked)
+                    action["related_uid"] = str(rel["uid"])
+                    if rng.random() < 0.85:
+                        action["related_folder"] = rel["folder"]
+                    action["related_outcome"] = rng.choice(
+                        ["repeat", "resolved", "resolved", "bogus"])
+                if rng.random() < 0.7:
+                    action["reason"] = rng.choice(["why", "", "Resolved x"])
+                if items and rng.random() < 0.3:
+                    action["title"] = rng.choice(items)["title"]
+            actions.append(action)
+
+        kept = worker._validate_reconcile_actions(
+            actions, tracked, items, always_keys, decisions)
+
+        tracked_set = {worker._email_key(e) for e in tracked}
+        for key in tracked_set:
+            decision = decisions[key]
+            assert decision["decision"] in ("track", "skip", "review"), \
+                (trial, key, decision)
+            assert decision.get("reason") is not None
+
+        # Recompute the invariant independently from the kept actions.
+        named, add_or_update = set(), set()
+        for a in kept:
+            op = str(a.get("op") or "").strip().lower()
+            if a.get("source_folder") and a.get("source_uid") is not None:
+                src = (str(a["source_folder"]), str(a["source_uid"]))
+                if op in ("add", "update", "cancel", "complete"):
+                    named.add(src)
+                    if op in ("add", "update"):
+                        add_or_update.add(src)
+                if op == "add":
+                    assert src in tracked_set, (trial, a)
+        active_ids = {worker._normalize_item_id(i["id"]) for i in items}
+        active_titles = {i["title"].strip().lower() for i in items}
+        valid_none = set()
+        for a in kept:
+            if str(a.get("op") or "").strip().lower() != "none":
+                continue
+            if not a.get("source_folder") or a.get("source_uid") is None:
+                continue
+            src = (str(a["source_folder"]), str(a["source_uid"]))
+            if worker._none_matches_active(a, active_ids, active_titles):
+                valid_none.add(src)
+                continue
+            rel_uid = a.get("related_uid")
+            if rel_uid is None:
+                continue
+            rel_folder = a.get("related_folder")
+            if rel_folder:
+                rel = (str(rel_folder), str(rel_uid))
+                if rel in add_or_update:
+                    valid_none.add(src)
+            else:
+                candidates = [
+                    worker._email_key(e) for e in tracked
+                    if str(e["uid"]) == str(rel_uid)]
+                if len(candidates) == 1 and candidates[0] in add_or_update:
+                    valid_none.add(src)
+        for key in tracked_set:
+            if decisions[key]["decision"] == "track":
+                assert key in named or key in valid_none, (
+                    trial, key, decisions[key], kept, actions)
