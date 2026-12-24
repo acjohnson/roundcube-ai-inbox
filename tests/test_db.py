@@ -1132,7 +1132,11 @@ def test_auto_backfill_mismatch_and_mixed_claim_nothing(clean_db, monkeypatch):
         "SELECT COUNT(*) AS c FROM ai_inbox_emails WHERE user_id=%s", (alice,))[0]["c"] == 0
 
 
-def test_auto_backfill_other_folder_blocks_claim(clean_db, monkeypatch):
+def test_auto_backfill_each_folder_checked_against_its_own_folder(clean_db, monkeypatch):
+    """NULL rows in several folders are each verified against this
+    mailbox's headers for that folder. The Archive row's UID is gone
+    from the mailbox (counts as neither), the INBOX row matches, and
+    nothing mismatches -- so the claim goes ahead."""
     alice, header_calls = _setup_auto_worker(
         clean_db, monkeypatch,
         header_map={"100": {"subject": "Subject 100", "sender": "Sender <s@example.com>"}})
@@ -1141,8 +1145,10 @@ def test_auto_backfill_other_folder_blocks_claim(clean_db, monkeypatch):
 
     worker.run_once()
 
-    assert _null_count(clean_db) == 2
-    assert header_calls == []  # folder check first: no IMAP fetch at all
+    assert _null_count(clean_db) == 0
+    # Both folders were checked (Archive first, sorted): each folder's
+    # comparable UIDs fetched for that folder.
+    assert header_calls == [["200"], ["100"]]
     assert alice
 
 
@@ -1427,10 +1433,11 @@ def test_decided_examples_balanced_and_latest_first(clean_db):
 
     examples = db_module.get_decided_email_examples(alice)
     decisions = [e["decision"] for e in examples]
-    # Balanced 15/5, then topped up from the track side to reach 30.
+    # Balanced 15 track + 5 skip, then topped up from the track side
+    # with the remaining older tracks: all 25 decided rows, capped at 30.
     assert decisions.count("skip") == 5
-    assert decisions.count("track") == 25
-    assert len(examples) == 30
+    assert decisions.count("track") == 20
+    assert len(examples) == 25
     assert all(set(e) == {"sender", "subject", "decision"} for e in examples)
     # Latest first within each decision group.
     track_subjects = [e["subject"] for e in examples if e["decision"] == "track"]
