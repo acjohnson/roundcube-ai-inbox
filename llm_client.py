@@ -138,7 +138,7 @@ JSON format:
   {"op": "complete", "item_id": 3, "source_folder": "INBOX", "source_uid": "104"},
   {"op": "none", "item_id": 4, "source_folder": "Alert", "source_uid": "201", "reason": "Same alert still tracked, unchanged"},
   {"op": "none", "source_folder": "Alert", "source_uid": "202", "related_folder": "INBOX", "related_uid": "101", "related_outcome": "repeat", "reason": "Same alert as the earlier email; the item from that email covers it"},
-  {"op": "none", "source_folder": "Alert", "source_uid": "203", "related_folder": "Alert", "related_uid": "204", "related_outcome": "resolved", "reason": "Alert resolved; it fired in an earlier email in this batch"}
+  {"op": "none", "source_folder": "Alert", "source_uid": "204", "related_folder": "Alert", "related_uid": "203", "related_outcome": "resolved", "reason": "Alert resolved; it fired in an earlier email in this batch"}
 ]
 
 If there are no changes, respond with an empty array: []"""
