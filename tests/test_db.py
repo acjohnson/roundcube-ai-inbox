@@ -700,8 +700,8 @@ def test_worker_retries_emails_after_llm_outage(clean_db, monkeypatch):
             for e in emails}
 
     def fake_reconcile(tracked, items, today=None, timezone_name=None):
-        return [{"op": "add", "title": "Task", "due_date": TOMORROW.isoformat(),
-                 "source_uid": "100"}]
+        return ([{"op": "add", "title": "Task", "due_date": TOMORROW.isoformat(),
+                  "source_uid": "100"}], set())
 
     alice = _patch_worker_common(clean_db, monkeypatch, fetch)
     monkeypatch.setattr(worker.llm_client, "triage_emails", fake_triage)
@@ -729,15 +729,15 @@ def test_worker_retries_emails_after_invalid_llm_json(clean_db, monkeypatch):
     alice = _patch_worker_common(clean_db, monkeypatch, fetch)
     mode = {"bad": True}
 
-    def fake_chat(system_prompt, user_prompt):
+    def fake_post(system_prompt, user_prompt):
         if mode["bad"]:
-            return "definitely not json"
+            return "definitely not json", "stop"
         if "triage assistant" in system_prompt:
             return ('[{"folder": "INBOX", "uid": "100", "decision": "track", '
-                    '"priority": "normal", "reason": "Task"}]')
-        return '[{"op": "add", "title": "Task", "due_date": null, "source_uid": "100"}]'
+                    '"priority": "normal", "reason": "Task"}]'), "stop"
+        return '[{"op": "add", "title": "Task", "due_date": null, "source_uid": "100"}]', "stop"
 
-    monkeypatch.setattr(llm_client, "_chat", fake_chat)
+    monkeypatch.setattr(llm_client, "_llm_post", fake_post)
 
     worker.run_once()
     assert db_module.get_processed_uids(alice, "INBOX") == set()
@@ -802,7 +802,7 @@ def test_backlog_larger_than_max_drains_over_runs(clean_db, monkeypatch, fake_im
     monkeypatch.setattr(Config, "ROUNDCUBE_USER", "alice@example.com")
     monkeypatch.setattr(Config, "MAX_EMAILS_PER_RUN", 2)
     monkeypatch.setattr(worker, "today_in_timezone", lambda tz=None: TODAY)
-    monkeypatch.setattr(llm_client, "_chat", lambda system, user: "[]")
+    monkeypatch.setattr(llm_client, "_llm_post", lambda system, user: ("[]", "stop"))
 
     fake_imap.reset([1, 2, 3, 4, 5])
     # Baseline established (UID 1 processed in an earlier run); a SINCE
@@ -1503,3 +1503,42 @@ def test_none_op_applies_as_noop(clean_db):
         [_decision_email(5, "INBOX")], alice, Config.IMAP_FOLDER, today=TODAY)
     assert counts == {"added": 0, "updated": 0, "cancelled": 0, "completed": 0}
     assert db_module.get_active_items(alice) == []
+
+
+def test_two_adds_for_one_email_create_two_items(clean_db):
+    """Several adds for one email are all kept: the second add must not
+    overwrite the item the first add just created in this batch."""
+    alice = clean_db.seed_user("alice@example.com")
+    counts = db_module.apply_actions_and_record_emails(
+        [{"op": "add", "title": "First task",
+          "source_folder": "INBOX", "source_uid": "5"},
+         {"op": "add", "title": "Second task",
+          "source_folder": "INBOX", "source_uid": "5"}],
+        [_decision_email(5, "INBOX")], alice, Config.IMAP_FOLDER, today=TODAY)
+
+    assert counts["added"] == 2 and counts["updated"] == 0
+    assert [i["title"] for i in db_module.get_active_items(alice)] == [
+        "First task", "Second task"]
+
+
+def test_plugin_item_matched_once_second_add_creates_new_item(clean_db):
+    """The add->update conversion matches items that existed before the
+    batch, each at most once: with a plugin-inserted item present, the
+    first add updates it and the second add creates its own item."""
+    alice = clean_db.seed_user("alice@example.com")
+    plugin_item = clean_db.add_item_raw(
+        alice, "Plugin's item", source_uid="5", source_folder="INBOX")
+
+    counts = db_module.apply_actions_and_record_emails(
+        [{"op": "add", "title": "Worker title A",
+          "source_folder": "INBOX", "source_uid": "5"},
+         {"op": "add", "title": "Worker title B",
+          "source_folder": "INBOX", "source_uid": "5"}],
+        [_decision_email(5, "INBOX")], alice, Config.IMAP_FOLDER,
+        valid_item_ids={plugin_item}, today=TODAY)
+
+    assert counts["added"] == 1 and counts["updated"] == 1
+    items = {i["id"]: i["title"] for i in db_module.get_active_items(alice)}
+    assert items[plugin_item] == "Worker title A"  # pre-existing item updated
+    assert "Worker title B" in items.values()      # second add inserted
+    assert len(items) == 2

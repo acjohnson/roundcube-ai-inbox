@@ -3,6 +3,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import timezone
 
 import db
 import imap_client
@@ -283,6 +284,8 @@ def _maybe_claim_null_user_rows(user_id):
 
 NO_DECISION_REASON = "The LLM gave no decision"
 NO_ACTION_REASON = "The LLM gave no action"
+TOO_LONG_REASON = "The LLM response was too long for this email"
+FIRED_AND_RESOLVED_REASON = "Fired and resolved"
 
 
 def _load_settings(user_id):
@@ -328,6 +331,51 @@ def _normalize_item_id(value):
     return None
 
 
+def _uid_sort_value(uid):
+    try:
+        return (0, int(uid), "")
+    except (TypeError, ValueError):
+        return (1, 0, str(uid))
+
+
+def _date_sort_value(value):
+    """Comparable timestamp for an email date: aware values use their
+    epoch, naive values are taken as UTC, missing dates sort last."""
+    if value is None:
+        return float("inf")
+    try:
+        if getattr(value, "tzinfo", None) is not None:
+            return value.timestamp()
+        return value.replace(tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return float("inf")
+
+
+def _sort_emails_for_processing(emails):
+    """Order fetched emails by date, oldest first, chunk by chunk.
+
+    Within each folder the order must stay UID-ascending: chunks are
+    saved one by one, and recording UID 10 while UID 9 (same folder)
+    sits in a later, failed chunk would move the folder's watermark
+    past 9 forever. So each email's effective date is the running
+    maximum of dates within its folder (in UID order) -- globally
+    oldest-effective-date first, per-folder UID order always kept.
+    """
+    by_folder = {}
+    for email in emails:
+        by_folder.setdefault(str(email.get("folder") or ""), []).append(email)
+    decorated = []
+    for folder, group in by_folder.items():
+        running = float("-inf")
+        for email in sorted(group, key=lambda e: _uid_sort_value(e["uid"])):
+            running = max(running, _date_sort_value(email.get("date")))
+            decorated.append((
+                running, folder, _uid_sort_value(email["uid"]),
+                str(email["uid"]), email))
+    decorated.sort(key=lambda item: item[:4])
+    return [item[4] for item in decorated]
+
+
 def _fair_share(remaining, folders_left):
     """This folder's slice of the remaining MAX_EMAILS_PER_RUN budget.
 
@@ -341,47 +389,91 @@ def _fair_share(remaining, folders_left):
     return max(1, -(-remaining // folders_left))
 
 
-def _moved_copy_decision(original):
-    """Decision fields for an email that moved folders (new UID, same
-    Message-ID): copy the original's decision/reason/priority and its
-    user_decision (the plugin's verdict is carried over, never changed
-    on the original row). A copy of a skipped email -- or of a review
-    nobody has decided on -- is stored as "duplicate" so it does not
-    show up twice in the user's lists."""
-    decision = original.get("decision")
-    user_decision = original.get("user_decision")
-    if decision == "skip" or (decision in (None, "review") and not user_decision):
-        decision = "duplicate"
+def _norm_message_id(value):
+    """Trimmed Message-ID for comparisons (angle brackets kept)."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _header_fingerprint(email):
+    """(sender, subject) trimmed -- a moved copy must match these too,
+    so a reused Message-ID cannot hide a different email."""
+    return (
+        str(email.get("sender") or "").strip(),
+        str(email.get("subject") or "").strip(),
+    )
+
+
+def _moved_copy_decision(original=None):
+    """Decision fields for a moved-email copy: always "duplicate" with
+    user_decision NULL, so the plugin never lists the same email twice
+    and decision examples never double-count it. Reason/priority are
+    copied from the original when known (context for the user)."""
     return {
-        "decision": decision,
-        "priority": _valid_priority(original.get("priority")),
-        "reason": original.get("reason") or "",
-        "user_decision": user_decision,
+        "decision": "duplicate",
+        "priority": _valid_priority(original.get("priority")) if original else "normal",
+        "reason": (original.get("reason") or "") if original else "",
+        "user_decision": None,
     }
 
 
 def _split_moved_copies(user_id, emails):
-    """(decisions, fresh): emails whose Message-ID was already processed
-    for this user (in any folder) are copies -- they are recorded
-    without an LLM call, inheriting the original's decision."""
+    """(decisions, fresh): emails recognisable as email already
+    processed for this user are copies -- recorded without an LLM call
+    as "duplicate" (see _moved_copy_decision).
+
+    An email is a copy when its Message-ID matches an already-processed
+    email (in any folder) AND sender and subject match too -- a reused
+    Message-ID alone must not hide a different email. The same check
+    also catches copies within this very run (e.g. one message sitting
+    in two watched folders): the first occurrence is triaged normally,
+    later ones are copies.
+    """
     decisions = {}
     fresh = []
+    by_message_id = {}   # normalised Message-ID -> DB row (or None), cached
+    seen_in_run = {}     # normalised Message-ID -> (sender, subject) first seen
     for email in emails:
         key = _email_key(email)
-        original = None
-        if email.get("message_id"):
-            original = db.get_email_by_message_id(user_id, email["message_id"])
-        if original is not None and not (
-            str(original.get("folder") or "") == key[0]
-            and str(original.get("uid")) == key[1]
-        ):
-            decisions[key] = _moved_copy_decision(original)
-            log.info(
-                "Email uid=%s folder=%r matches already-processed uid=%s "
-                "folder=%r by Message-ID; recording the moved copy "
-                "without triage",
-                key[1], key[0], original.get("uid"), original.get("folder"),
-            )
+        message_id = _norm_message_id(email.get("message_id"))
+        fingerprint = _header_fingerprint(email)
+        copy_of = None
+        if message_id:
+            if message_id not in by_message_id:
+                by_message_id[message_id] = db.get_email_by_message_id(
+                    user_id, message_id)
+            original = by_message_id[message_id]
+            if (
+                original is not None
+                and _header_fingerprint(original) == fingerprint
+                and not (
+                    str(original.get("folder") or "") == key[0]
+                    and str(original.get("uid")) == key[1]
+                )
+            ):
+                copy_of = original
+            elif seen_in_run.get(message_id) == fingerprint:
+                copy_of = "same-run"
+            seen_in_run.setdefault(message_id, fingerprint)
+        if copy_of is not None:
+            decisions[key] = _moved_copy_decision(
+                copy_of if copy_of != "same-run" else None)
+            if copy_of == "same-run":
+                log.info(
+                    "Email uid=%s folder=%r duplicates another email "
+                    "fetched this run (same Message-ID, sender and "
+                    "subject); recording as duplicate without triage",
+                    key[1], key[0],
+                )
+            else:
+                log.info(
+                    "Email uid=%s folder=%r matches already-processed "
+                    "uid=%s folder=%r by Message-ID, sender and subject; "
+                    "recording as duplicate without triage",
+                    key[1], key[0], copy_of.get("uid"), copy_of.get("folder"),
+                )
         else:
             fresh.append(email)
     return decisions, fresh
@@ -484,21 +576,45 @@ def _none_matches_active(action, active_ids, active_titles):
     return False
 
 
+def _action_related_key(action, by_uid):
+    """The (folder, uid) a none action's related email names, or None.
+    Folder may be omitted when the UID matches exactly one tracked
+    email in this batch."""
+    uid = action.get("related_uid")
+    if uid is None or str(uid).strip() == "":
+        return None
+    folder = action.get("related_folder")
+    folder = str(folder).strip() if isinstance(folder, str) and folder.strip() else None
+    if folder:
+        return (folder, str(uid))
+    candidates = by_uid.get(str(uid)) or []
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _validate_reconcile_actions(actions, tracked_emails, current_items,
                                 always_keys, decisions):
-    """Check the LLM's reconcile actions against this cycle's decisions.
+    """Check the LLM's reconcile actions against this chunk's decisions.
 
-    Returns the actions worth applying, with guarantees enforced here:
+    Returns the actions worth applying. Several actions may cover one
+    email (two tasks, cancel + add, ...). Guarantees enforced here:
 
-    - every add/none names a tracked email from this batch (by
-      (folder, uid)); each email gets at most one add-or-none.
-    - every tracked email is covered by an action, or ends up as:
-      a synthesized add with the subject as title (always-rule emails),
-      or a review demotion -- "The LLM gave no action", or the reason
-      from a none action that matches no active item.
-    - update/cancel/complete must target an active item; add/update
-      priorities are made valid (falling back to the triage decision).
-    Demotions are written into ``decisions``.
+    - adds and nones must name a tracked email from this chunk;
+      update/cancel/complete must target an active item. Priorities on
+      add/update are made valid (falling back to the triage decision).
+    - an update/cancel/complete without a (usable) source is attributed
+      to the chunk's only uncovered tracked email when there is exactly
+      one; otherwise it stays unattributed -- and then an always-rule
+      email is NOT given a synthesized add (the stray action may be
+      its), it is recorded as review instead.
+    - a none may instead point at another email in the chunk
+      (related_folder/related_uid): "repeat" requires that email to have
+      a kept add or update, else review; "resolved" pairs the two emails
+      as skip ("Fired and resolved", adds for the firing email are
+      suppressed) -- also for always-rule emails. A "resolved" none with
+      no related email means the alert has no item: skip, except for
+      always-rule emails (stay tracked).
+    - every tracked email ends covered, synthesized (always rules), or
+      demoted to review in ``decisions`` with a reason.
     """
     tracked_keys = [_email_key(e) for e in tracked_emails]
     tracked_set = set(tracked_keys)
@@ -516,9 +632,20 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
 
     kept = []
     covered = set()
-    add_none_covered = set()
+    add_keys = set()
+    update_keys = set()
     demoted = {}
+    sourceless = []       # kept update/cancel/complete without a tracked source
+    deferred_nones = []   # (action, key, related_key)
+    pair_skip = set()     # keys stored skip as "Fired and resolved"
+    skip_resolved = {}    # key -> reason (resolved alert, no item)
 
+    def _stamp(action, key):
+        action = dict(action)
+        action["source_folder"], action["source_uid"] = key[0], key[1]
+        return action
+
+    # Phase 1: adds and item operations; collect nones for phase 2.
     for action in actions or []:
         if not isinstance(action, dict):
             log.warning("Dropping invalid reconcile action (not an object): %r", action)
@@ -530,39 +657,27 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
             continue
         key = _action_source_key(action, by_uid)
 
-        if op in ("add", "none"):
+        if op == "none":
             if key is None or key not in tracked_set:
-                log.warning("Dropping %s action that does not name a tracked "
-                            "email from this batch: %r", op, action)
+                log.warning("Dropping none action that does not name a tracked "
+                            "email from this batch: %r", action)
                 continue
-            if key in demoted or key in add_none_covered:
-                log.warning("Dropping duplicate %s action for uid=%s folder=%r "
-                            "(already covered)", op, key[1], key[0])
+            deferred_nones.append((action, key, _action_related_key(action, by_uid)))
+            continue
+
+        if op == "add":
+            if key is None or key not in tracked_set:
+                log.warning("Dropping add action that does not name a tracked "
+                            "email from this batch: %r", action)
                 continue
-            if op == "none":
-                if not _none_matches_active(action, active_ids, active_titles):
-                    demoted[key] = (
-                        str(action.get("reason") or "").strip() or NO_ACTION_REASON
-                    )
-                    log.warning(
-                        "uid=%s folder=%r: reconcile said none but no matching "
-                        "active item; recording as review", key[1], key[0])
-                    continue
-                action = dict(action, source_folder=key[0], source_uid=key[1])
-                add_none_covered.add(key)
-                covered.add(key)
-                kept.append(action)
-                continue
-            # add: stamp the resolved source and a valid priority.
-            action = dict(action)
-            action["source_folder"], action["source_uid"] = key
+            action = _stamp(action, key)
             action["priority"] = _valid_priority(
                 action.get("priority"), decisions[key].get("priority", "normal"))
             if not isinstance(action.get("source_subject"), str) \
                     or not action["source_subject"].strip():
                 action["source_subject"] = email_by_key[key].get("subject") or ""
-            add_none_covered.add(key)
             covered.add(key)
+            add_keys.add(key)
             kept.append(action)
             continue
 
@@ -574,17 +689,118 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
             continue
         action = dict(action)
         if key is not None and key in tracked_set:
+            action = _stamp(action, key)
             covered.add(key)
-            if op == "update" and _valid_priority(action.get("priority"), None) is None:
-                action["priority"] = decisions[key].get("priority", "normal")
+            if op == "update":
+                update_keys.add(key)
+                if _valid_priority(action.get("priority"), None) is None:
+                    action["priority"] = decisions[key].get("priority", "normal")
+        else:
+            sourceless.append(action)
         kept.append(action)
 
+    # Phase 2: none actions (validity may depend on other emails' adds).
+    for action, key, related_key in deferred_nones:
+        outcome = str(action.get("related_outcome") or "").strip().lower()
+        reason = str(action.get("reason") or "").strip()
+        related = (
+            related_key
+            if related_key is not None and related_key != key
+            and related_key in tracked_set
+            else None
+        )
+        if outcome == "resolved" and related is not None:
+            # Fired and resolved within this chunk: no item. Both emails
+            # are stored skip (also for always rules); any add for the
+            # firing email is suppressed in phase 4.
+            pair_skip.add(key)
+            pair_skip.add(related)
+            covered.add(key)
+            kept.append(_stamp(action, key))
+        elif outcome == "resolved":
+            # Resolves an alert with no tracked item: skip -- except an
+            # always-rule email, which stays tracked (covered by none).
+            covered.add(key)
+            kept.append(_stamp(action, key))
+            if key not in always_keys:
+                skip_resolved[key] = reason or "Alert resolved"
+        elif related is not None:
+            # Repeat of an alert another email in this chunk covers.
+            if related in add_keys or related in update_keys:
+                covered.add(key)
+                kept.append(_stamp(action, key))
+            else:
+                demoted[key] = reason or NO_ACTION_REASON
+                log.warning("uid=%s folder=%r: repeat none points at uid=%s "
+                            "folder=%r which has no kept add/update; "
+                            "recording as review", key[1], key[0],
+                            related[1], related[0])
+        elif _none_matches_active(action, active_ids, active_titles):
+            covered.add(key)
+            kept.append(_stamp(action, key))
+        else:
+            demoted[key] = reason or NO_ACTION_REASON
+            log.warning("uid=%s folder=%r: reconcile said none but no matching "
+                        "active item; recording as review", key[1], key[0])
+
+    # Phase 3: attribute sourceless item operations when exactly one
+    # tracked email is still uncovered.
+    for action in list(sourceless):
+        uncovered = [k for k in tracked_keys if k not in covered]
+        if len(uncovered) != 1:
+            break
+        target = uncovered[0]
+        action["source_folder"], action["source_uid"] = target
+        covered.add(target)
+        sourceless.remove(action)
+        if str(action.get("op") or "").strip().lower() == "update":
+            update_keys.add(target)
+            if _valid_priority(action.get("priority"), None) is None:
+                action["priority"] = decisions[target].get("priority", "normal")
+        log.info("Attributed sourceless %s (item_id %r) to uid=%s folder=%r: "
+                 "the only uncovered tracked email",
+                 action.get("op"), action.get("item_id"), target[1], target[0])
+
+    # Phase 4: suppress adds for firing emails paired with a resolution,
+    # then settle every tracked email's stored decision.
+    if pair_skip:
+        kept = [
+            a for a in kept
+            if not (
+                str(a.get("op") or "").strip().lower() == "add"
+                and (str(a.get("source_folder") or ""),
+                     str(a.get("source_uid") or "")) in pair_skip
+            )
+        ]
     for key in tracked_keys:
-        if key in always_keys and key not in covered:
-            # Always-rule emails must end as add or update -- even when
-            # reconcile gave a none that matches nothing. (If an item
-            # already exists for this email, the db layer turns this
-            # add into an update of it.)
+        old = decisions[key]
+        if key in pair_skip:
+            decisions[key] = {
+                "decision": "skip",
+                "priority": old.get("priority", "normal"),
+                "reason": FIRED_AND_RESOLVED_REASON,
+            }
+        elif key in skip_resolved:
+            decisions[key] = {
+                "decision": "skip",
+                "priority": old.get("priority", "normal"),
+                "reason": skip_resolved[key],
+            }
+        elif key in covered:
+            pass  # stays track
+        elif key in always_keys and sourceless:
+            # An unattributed update/cancel/complete is still floating
+            # around; it may belong to this email, so do NOT synthesize
+            # a possible duplicate item -- record review instead.
+            decisions[key] = {
+                "decision": "review",
+                "priority": old.get("priority", "normal"),
+                "reason": NO_ACTION_REASON,
+            }
+            log.warning("uid=%s folder=%r matched an always rule but has no "
+                        "action and an unattributed item operation remains; "
+                        "recording as review", key[1], key[0])
+        elif key in always_keys:
             email = email_by_key[key]
             kept.append({
                 "op": "add",
@@ -599,14 +815,12 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
                      "reconcile gave no add/update; adding an item "
                      "from its subject", key[1], key[0])
         elif key in demoted:
-            old = decisions[key]
             decisions[key] = {
                 "decision": "review",
                 "priority": old.get("priority", "normal"),
                 "reason": demoted[key],
             }
-        elif key not in covered:
-            old = decisions[key]
+        else:
             decisions[key] = {
                 "decision": "review",
                 "priority": old.get("priority", "normal"),
@@ -615,6 +829,102 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
             log.warning("uid=%s folder=%r was tracked but reconcile gave "
                         "it no action; recording as review", key[1], key[0])
     return kept
+
+
+def _process_chunk(user_id, settings, chunk_emails, copy_decisions, examples,
+                   current_items, today, timezone_name):
+    """Triage + reconcile + save ONE chunk of emails (one transaction).
+
+    ``copy_decisions`` holds pre-decided moved-email copies for the
+    whole run; this chunk's copies are stamped from it without any LLM
+    call. Returns the db counts for the chunk. Any LLM/DB failure
+    propagates -- nothing in this chunk is recorded, so it is retried
+    next cycle.
+    """
+    decisions = {}
+    fresh_emails = []
+    for email in chunk_emails:
+        key = _email_key(email)
+        if key in copy_decisions:
+            decisions[key] = copy_decisions[key]
+        else:
+            fresh_emails.append(email)
+
+    # The user's always/never rules, in code, before the LLM.
+    # `always` wins over `never`.
+    rule_decisions, always_emails, llm_emails = _apply_user_rules(
+        settings, fresh_emails)
+    decisions.update(rule_decisions)
+    always_keys = {_email_key(e) for e in always_emails}
+
+    # Triage whatever the rules did not decide -- plus the always-rule
+    # emails, whose priority still comes from the LLM even though their
+    # decision is forced. Examples of the user's own past decisions
+    # teach the LLM.
+    llm_decisions = {}
+    triage_input = always_emails + llm_emails
+    if triage_input:
+        llm_decisions = llm_client.triage_emails(
+            triage_input, settings=settings, examples=examples,
+            active_titles=[item.get("title") for item in current_items],
+            today=today, timezone_name=timezone_name)
+    _finalise_llm_decisions(settings, llm_emails, llm_decisions, decisions)
+    _apply_always_priorities(always_emails, llm_decisions, decisions)
+
+    # Reconcile the tracked emails against current items, then enforce
+    # coverage in code (see _validate_reconcile_actions). Emails whose
+    # reconcile response truncated even alone are recorded as review
+    # with a clear reason; the rest still get their actions.
+    tracked_emails = [
+        e for e in fresh_emails
+        if decisions[_email_key(e)]["decision"] == "track"
+    ]
+    actions = []
+    if tracked_emails:
+        raw_actions, too_long_keys = llm_client.reconcile_actions(
+            tracked_emails, current_items,
+            today=today, timezone_name=timezone_name)
+        if too_long_keys:
+            for key in too_long_keys:
+                old = decisions[key]
+                decisions[key] = {
+                    "decision": "review",
+                    "priority": old.get("priority", "normal"),
+                    "reason": TOO_LONG_REASON,
+                }
+            tracked_emails = [
+                e for e in tracked_emails if _email_key(e) not in too_long_keys]
+        if tracked_emails:
+            actions = _validate_reconcile_actions(
+                raw_actions, tracked_emails, current_items, always_keys, decisions)
+
+    # Stamp every email in the chunk with its final decision fields
+    # (copies included) and log the decision per email. Every email
+    # gets a decision -- none is left unrecorded.
+    for email in chunk_emails:
+        decision = decisions[_email_key(email)]
+        email["decision"] = decision["decision"]
+        email["reason"] = decision.get("reason") or ""
+        email["priority"] = _valid_priority(decision.get("priority"))
+        if "user_decision" in decision:
+            email["user_decision"] = decision["user_decision"]
+        log.info("Email folder=%r uid=%s decision=%s priority=%s reason=%r",
+                 _email_key(email)[0], email["uid"], email["decision"],
+                 email["priority"], email["reason"])
+
+    # Apply actions and record emails in ONE transaction. A valid []
+    # still records the emails as processed (success, nothing to do).
+    valid_item_ids = {item["id"] for item in current_items}
+    batch_pairs = {_email_key(e) for e in chunk_emails}
+    return db.apply_actions_and_record_emails(
+        actions,
+        chunk_emails,
+        user_id,
+        Config.IMAP_FOLDER,
+        valid_item_ids=valid_item_ids,
+        batch_uids=batch_pairs,
+        today=today,
+    )
 
 
 def run_once():
@@ -743,96 +1053,64 @@ def run_once():
         log.info("Processing %d new emails across %d folder(s)",
                  len(fetched_emails), len(settings.folders))
 
-        # Current state for THIS user only.
-        current_items = db.get_active_items(user_id)
+        # Oldest first (per-folder UID order kept -- see
+        # _sort_emails_for_processing), then handled in chunks of
+        # TRIAGE_BATCH_SIZE: triage + reconcile + one transaction per
+        # chunk, reloading this user's active items before each chunk
+        # so earlier chunks' items are visible to later ones. A chunk
+        # that fails stops the run with the error recorded and earlier
+        # chunks saved; because folders are recorded in UID order, no
+        # later email can strand an earlier one below its watermark.
+        ordered_emails = _sort_emails_for_processing(fetched_emails)
 
-        # 1) Moved-email copies: same Message-ID already processed (in
-        #    any folder) -> record without an LLM call, copying the
-        #    original's decision (see _moved_copy_decision).
-        decisions, fresh_emails = _split_moved_copies(user_id, fetched_emails)
+        # Moved-email copies are decided up front (no LLM call per copy);
+        # each chunk stamps its copies from this map.
+        copy_decisions, _fresh_emails = _split_moved_copies(
+            user_id, ordered_emails)
 
-        # 2) The user's always/never rules, in code, before the LLM.
-        #    `always` wins over `never`.
-        rule_decisions, always_emails, llm_emails = _apply_user_rules(
-            settings, fresh_emails)
-        decisions.update(rule_decisions)
-        always_keys = {_email_key(e) for e in always_emails}
-
-        # 3) Triage whatever the rules did not decide -- plus the
-        #    always-rule emails, whose priority still comes from the
-        #    LLM even though their decision is forced. Examples of the
-        #    user's own past decisions teach the LLM. Any failure
-        #    (outage, invalid JSON, ...) propagates: nothing is
-        #    recorded yet, so the batch is retried next cycle.
         try:
             examples = db.get_decided_email_examples(user_id)
         except Exception:
             log.exception("Could not load decided-email examples for "
                           "user_id=%s; triaging without them", user_id)
             examples = []
-        llm_decisions = {}
-        triage_input = always_emails + llm_emails
-        if triage_input:
-            llm_decisions = llm_client.triage_emails(
-                triage_input, settings=settings, examples=examples,
-                active_titles=[item.get("title") for item in current_items],
-                today=today, timezone_name=timezone_name)
-        _finalise_llm_decisions(settings, llm_emails, llm_decisions, decisions)
-        _apply_always_priorities(always_emails, llm_decisions, decisions)
 
-        # 4) Reconcile the tracked emails against current items, then
-        #    enforce coverage in code (see _validate_reconcile_actions).
-        tracked_emails = [
-            e for e in fresh_emails
-            if decisions[_email_key(e)]["decision"] == "track"
-        ]
-        actions = []
-        if tracked_emails:
-            raw_actions = llm_client.reconcile_actions(
-                tracked_emails, current_items,
-                today=today, timezone_name=timezone_name)
-            actions = _validate_reconcile_actions(
-                raw_actions, tracked_emails, current_items, always_keys, decisions)
-
-        # Stamp every fetched email with its final decision fields
-        # (copies included) and log the decision per email. Every
-        # fetched email gets a decision -- none is left unrecorded.
-        for email in fetched_emails:
-            decision = decisions[_email_key(email)]
-            email["decision"] = decision["decision"]
-            email["reason"] = decision.get("reason") or ""
-            email["priority"] = _valid_priority(decision.get("priority"))
-            if "user_decision" in decision:
-                email["user_decision"] = decision["user_decision"]
-            log.info("Email folder=%r uid=%s decision=%s priority=%s reason=%r",
-                     _email_key(email)[0], email["uid"], email["decision"],
-                     email["priority"], email["reason"])
-
-        # Apply actions and record emails in ONE transaction. A valid []
-        # still records the emails as processed (success, nothing to do).
-        valid_item_ids = {item["id"] for item in current_items}
-        batch_pairs = {_email_key(e) for e in fetched_emails}
-        counts = db.apply_actions_and_record_emails(
-            actions,
-            fetched_emails,
-            user_id,
-            Config.IMAP_FOLDER,
-            valid_item_ids=valid_item_ids,
-            batch_uids=batch_pairs,
-            today=today,
-        )
-        emails_processed = len(fetched_emails)
-        log.info(
-            "Applied: +%d added, %d updated, %d cancelled, %d completed; "
-            "%d emails recorded processed",
-            counts["added"], counts["updated"], counts["cancelled"],
-            counts["completed"], emails_processed,
-        )
+        chunk_size = max(1, Config.TRIAGE_BATCH_SIZE)
+        chunk_error = None
+        for start in range(0, len(ordered_emails), chunk_size):
+            chunk = ordered_emails[start:start + chunk_size]
+            try:
+                current_items = db.get_active_items(user_id)
+                chunk_counts = _process_chunk(
+                    user_id, settings, chunk, copy_decisions, examples,
+                    current_items, today=today, timezone_name=timezone_name)
+            except Exception as e:
+                chunk_error = str(e)
+                log.exception("Processing chunk of emails %d-%d of %d failed; "
+                              "stopping (earlier chunks remain saved, this "
+                              "chunk is retried next cycle)",
+                              start + 1, start + len(chunk), len(ordered_emails))
+                break
+            for key in counts:
+                counts[key] += chunk_counts[key]
+            emails_processed += len(chunk)
+            log.info(
+                "Chunk applied: +%d added, %d updated, %d cancelled, "
+                "%d completed; %d emails recorded processed so far",
+                chunk_counts["added"], chunk_counts["updated"],
+                chunk_counts["cancelled"], chunk_counts["completed"],
+                emails_processed,
+            )
 
         # Folder failures were isolated above (the other folders were
-        # still saved); record them on the run so they stay visible.
+        # still processed); a chunk failure stops the run with earlier
+        # chunks saved. Record whatever happened on the run, together
+        # with the counts that were actually saved.
+        error_parts = list(folder_errors)
+        if chunk_error:
+            error_parts.append(chunk_error)
         db.finish_run(run_id, emails_processed, counts,
-                      error="; ".join(folder_errors) or None, user_id=user_id)
+                      error="; ".join(error_parts) or None, user_id=user_id)
 
     except Exception as e:
         error = str(e)

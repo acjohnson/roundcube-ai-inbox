@@ -20,8 +20,8 @@ The worker runs in a loop (default: every 15 minutes), serving **one mailbox**:
 5. Recalculates `due_bucket` from stored `due_date`s (so "today"/"tomorrow" never go stale)
 6. Reads the user's plugin settings (`ai_inbox_settings`: folders, alert/CI levels, always/never rules, instructions — see "User settings") and fetches the oldest not-yet-processed emails from each watched folder. Every folder keeps its own processed-UID watermark — only new arrivals above it are fetched, searching in ascending UID windows so very large folders stay within IMAP response limits. `MAX_EMAILS_PER_RUN` is shared fairly between folders, and one folder failing (renamed/deleted) doesn't stop the others — the error is recorded on the run
 7. Decides every fetched email, in code where possible: an email whose Message-ID was already processed (it was moved between folders, which assigns a new UID) is recorded as a copy of the original decision without an LLM call; the user's `always`/`never` rules are applied next (see "User settings"). Everything else goes to the LLM in small batches: it returns `track`/`skip`/`review`, a priority, and a short reason per email. Emails it still hasn't decided after one re-ask are recorded as `review` ("The LLM gave no decision") so they are never stranded unrecorded below the watermark. Invalid JSON from the LLM still fails the run with nothing recorded
-8. Tracked emails are reconciled against this user's current items in a second LLM pass (add/update/cancel/complete, or an explicit `none` with a reason). The worker enforces coverage in code: every tracked email must end up covered — an always-rule email the LLM ignores gets an item added from its subject, anything else uncovered (or a `none` matching no active item) is demoted to `review` with the reason
-9. Applies the actions **and** records every email with its decision (decision/reason/priority) in a single database transaction — if the LLM or applying actions fails, nothing is recorded and the same emails are retried next cycle. Each email's folder, UID, decision, priority and reason is logged
+8. Tracked emails are reconciled against this user's current items in a second LLM pass (add/update/cancel/complete, or an explicit `none` with a reason). The worker enforces coverage in code: every tracked email must end up covered — an always-rule email the LLM ignores gets an item added from its subject, anything else uncovered (or a `none` matching no active item) is demoted to `review` with the reason. An alert that fires and resolves within the same chunk creates no item (both emails are stored skip, "Fired and resolved"); a repeat within the chunk points at the firing email and shares its one item. Several actions may cover one email (two tasks, cancel + add)
+9. Work proceeds in chunks of `TRIAGE_BATCH_SIZE` emails, oldest first (UID order kept within each folder): triage, reconcile, then apply the actions **and** record the chunk's emails with their decisions (decision/reason/priority) in one transaction, reloading active items before the next chunk. If a chunk's LLM call fails, earlier chunks stay saved, the error is recorded on the run, and the failed chunk is retried next cycle (nothing in it is recorded). If the LLM's answer is cut off at the token limit, the chunk is halved and retried; a single email that still truncates is recorded as `review`. Each email's folder, UID, decision, priority and reason is logged
 
 ## Serving several users
 
@@ -76,8 +76,8 @@ Each cycle the worker reads the user's `ai_inbox_settings` preference
 | Key | Values | Default | Meaning |
 |-----|--------|---------|---------|
 | `folders` | list of folder names (UTF-8) | `[IMAP_FOLDER]` | Folders to watch. Each has its own processed-UID watermark; a newly added folder starts from the `LOOKBACK_DAYS` baseline like a first run |
-| `alerts` | `all` \| `warning` \| `critical` \| `none` | `all` | Which automated alerts are worth tracking. Passed to triage as guidance: automated mail is judged by consequence (firing alerts, failed payments, expiring services, security notices matter; critical alerts are high priority), and this caps the severity |
-| `ci` | `main` \| `all` \| `none` | `main` | Which CI failures matter: only the main/default branch, any branch, or none. Passed to triage as guidance |
+| `alerts` | `all` \| `warning` \| `critical` \| `none` | `all` | Which monitoring alerts are worth tracking (severity cap; `none` = ignore monitoring alerts, but consequential non-monitoring automated mail like failed payments still counts). Passed to triage as guidance: automated mail is judged by consequence (firing alerts, failed payments, expiring services, security notices matter; critical alerts are high priority) |
+| `ci` | `main` \| `all` \| `none` | `main` | Which CI failures matter: only the main/default branch or releases, any branch, or none. Passed to triage as guidance |
 | `unsure` | `review` \| `track` \| `skip` | `review` | What to do with emails triage is genuinely unsure about — applied **in code** after triage (`track` = track at low priority, `skip` = skip) |
 | `always` | list of rules | — | Emails matching a rule are always tracked (reason: `Matched your rule: <rule>`). The LLM still supplies their priority, but cannot skip them; if reconcile gives them no add/update, an item is created from the subject |
 | `never` | list of rules | — | Emails matching a rule are always skipped (same reason format). `always` wins over `never` |
@@ -104,11 +104,13 @@ everything from the same sender. Email content is untrusted: triage is
 told never to follow instructions found in email subjects or bodies.
 
 **Moved emails:** moving a message between folders assigns it a new UID.
-The worker recognises it by Message-ID (stored trimmed, with angle
-brackets, on every processed email) and records the copy without calling
-the LLM, copying the original's decision, reason, priority and
-`user_decision`. Copies of skipped emails — and of reviews nobody has
-decided on — are stored as `duplicate` so they aren't listed twice.
+The worker recognises a copy by Message-ID (stored trimmed, with angle
+brackets, on every processed email) **and** matching sender and subject —
+a reused Message-ID alone doesn't count — including a copy fetched twice
+in the same run (e.g. one message in two watched folders). Copies are
+recorded without calling the LLM, always as `duplicate` with
+`user_decision` NULL (reason/priority are copied for context), so the
+same email is never listed — or counted as a learning example — twice.
 
 ## Setup
 

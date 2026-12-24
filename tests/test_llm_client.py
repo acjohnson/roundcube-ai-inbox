@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import date
 
 import pytest
@@ -97,7 +98,7 @@ def test_reconcile_system_prompt_asks_for_due_date_not_bucket():
     # Relative dates are resolved against each email's own date.
     assert "against THAT EMAIL'S date" in prompt
     # Every tracked email must be covered, by name.
-    assert 'MUST be covered by exactly one action' in prompt
+    assert "at least one action" in prompt
     assert '"op": "none"' in prompt
     assert '"priority"' in prompt
 
@@ -182,7 +183,7 @@ def test_triage_prompt_includes_settings_guidance():
     settings = parse_settings({"alerts": "none", "ci": "none"}, "INBOX")
     prompt = llm_client._build_triage_prompt(
         [_email(1)], settings=settings, body_chars=1500)
-    assert "do not track automated alert" in prompt
+    assert "ignore monitoring alerts" in prompt
     assert "ignore CI/build emails entirely" in prompt
 
 
@@ -224,32 +225,32 @@ def test_triage_prompt_without_optional_sections():
 
 # --- triage_emails flow -----------------------------------------------------
 
-def _scripted_chat(responses):
-    """_chat stand-in returning scripted responses in order, recording calls."""
+def _scripted_post(responses):
+    """_llm_post stand-in returning scripted (content, finish_reason) pairs."""
     calls = []
 
     def fake_chat(system_prompt, user_prompt):
         calls.append((system_prompt, user_prompt))
-        return responses[len(calls) - 1]
+        return responses[len(calls) - 1], "stop"
 
     return fake_chat, calls
 
 
 def test_triage_invalid_json_raises(monkeypatch):
-    fake_chat, _calls = _scripted_chat(["this is not json"])
-    monkeypatch.setattr(llm_client, "_chat", fake_chat)
+    fake_post, _calls = _scripted_post(["this is not json"])
+    monkeypatch.setattr(llm_client, "_llm_post", fake_post)
     with pytest.raises(LLMResponseError):
         llm_client.triage_emails([_email(100)])
 
 
 def test_triage_valid_flow_keys_by_folder_uid(monkeypatch):
-    fake_chat, calls = _scripted_chat([json.dumps([
+    fake_post, calls = _scripted_post([json.dumps([
         {"folder": "INBOX", "uid": "100", "decision": "track",
          "priority": "high", "reason": "Critical alert firing"},
         {"folder": "INBOX", "uid": "101", "decision": "skip",
          "priority": "low", "reason": "Routine report"},
     ])])
-    monkeypatch.setattr(llm_client, "_chat", fake_chat)
+    monkeypatch.setattr(llm_client, "_llm_post", fake_post)
     decisions = llm_client.triage_emails([_email(100), _email(101)])
     assert decisions[("INBOX", "100")]["decision"] == "track"
     assert decisions[("INBOX", "100")]["priority"] == "high"
@@ -258,7 +259,7 @@ def test_triage_valid_flow_keys_by_folder_uid(monkeypatch):
 
 
 def test_triage_batches_by_batch_size(monkeypatch):
-    fake_chat, calls = _scripted_chat([
+    fake_post, calls = _scripted_post([
         json.dumps([{"folder": "INBOX", "uid": "1", "decision": "skip",
                      "priority": "low", "reason": "r"},
                     {"folder": "INBOX", "uid": "2", "decision": "skip",
@@ -266,7 +267,7 @@ def test_triage_batches_by_batch_size(monkeypatch):
         json.dumps([{"folder": "INBOX", "uid": "3", "decision": "skip",
                      "priority": "low", "reason": "r"}]),
     ])
-    monkeypatch.setattr(llm_client, "_chat", fake_chat)
+    monkeypatch.setattr(llm_client, "_llm_post", fake_post)
     decisions = llm_client.triage_emails(
         [_email(1), _email(2), _email(3)], batch_size=2)
     assert set(decisions) == {("INBOX", "1"), ("INBOX", "2"), ("INBOX", "3")}
@@ -276,13 +277,13 @@ def test_triage_batches_by_batch_size(monkeypatch):
 def test_triage_reasks_once_for_missing_then_gives_up(monkeypatch):
     # First response decides only uid 1; the re-ask also omits uid 2, which
     # is then absent (the caller records it as review).
-    fake_chat, calls = _scripted_chat([
+    fake_post, calls = _scripted_post([
         json.dumps([{"folder": "INBOX", "uid": "1", "decision": "track",
                      "priority": "normal", "reason": "r"}]),
         json.dumps([{"folder": "INBOX", "uid": "1", "decision": "track",
                      "priority": "normal", "reason": "r"}]),
     ])
-    monkeypatch.setattr(llm_client, "_chat", fake_chat)
+    monkeypatch.setattr(llm_client, "_llm_post", fake_post)
     decisions = llm_client.triage_emails([_email(1), _email(2)])
     assert set(decisions) == {("INBOX", "1")}
     assert len(calls) == 2  # initial + one re-ask of the missing only
@@ -295,8 +296,8 @@ def test_triage_missing_folder_matched_only_when_uid_unambiguous(monkeypatch):
     # Same UID in two folders, LLM omits the folder -> ambiguous, dropped
     # (and re-asked once, still ambiguous -> absent for both).
     entry = {"uid": "5", "decision": "track", "priority": "normal", "reason": "r"}
-    fake_chat, calls = _scripted_chat([json.dumps([entry]), json.dumps([entry])])
-    monkeypatch.setattr(llm_client, "_chat", fake_chat)
+    fake_post, calls = _scripted_post([json.dumps([entry]), json.dumps([entry])])
+    monkeypatch.setattr(llm_client, "_llm_post", fake_post)
     decisions = llm_client.triage_emails(
         [_email(5, folder="INBOX"), _email(5, folder="Alert")])
     assert decisions == {}
@@ -304,28 +305,89 @@ def test_triage_missing_folder_matched_only_when_uid_unambiguous(monkeypatch):
 
 
 def test_triage_empty_input_is_empty_success(monkeypatch):
-    monkeypatch.setattr(llm_client, "_chat", lambda s, u: (_ for _ in ()).throw(
+    monkeypatch.setattr(llm_client, "_llm_post", lambda s, u: (_ for _ in ()).throw(
         AssertionError("must not call the LLM")))
     assert llm_client.triage_emails([]) == {}
 
 
 def test_reconcile_actions_flow_and_empty(monkeypatch):
-    fake_chat, calls = _scripted_chat([
+    fake_post, calls = _scripted_post([
         '[{"op": "add", "title": "Party", "due_date": "2026-01-16", '
         '"priority": "normal", "source_folder": "INBOX", "source_uid": "100"}]'])
-    monkeypatch.setattr(llm_client, "_chat", fake_chat)
-    actions = llm_client.reconcile_actions(
+    monkeypatch.setattr(llm_client, "_llm_post", fake_post)
+    actions, too_long = llm_client.reconcile_actions(
         [_email(100)], [], today=date(2026, 1, 15), timezone_name="Pacific/Auckland")
+    assert too_long == set()
     assert actions == [{
         "op": "add", "title": "Party", "due_date": "2026-01-16",
         "priority": "normal", "source_folder": "INBOX", "source_uid": "100"}]
     assert "timezone Pacific/Auckland" in calls[0][1]
 
-    monkeypatch.setattr(llm_client, "_chat", lambda s, u: "not json")
+    monkeypatch.setattr(llm_client, "_llm_post", lambda s, u: ("not json", "stop"))
     with pytest.raises(LLMResponseError):
         llm_client.reconcile_actions([_email(100)], [])
 
     # No tracked emails -> no LLM call, empty success.
-    monkeypatch.setattr(llm_client, "_chat", lambda s, u: (_ for _ in ()).throw(
+    monkeypatch.setattr(llm_client, "_llm_post", lambda s, u: (_ for _ in ()).throw(
         AssertionError("must not call the LLM")))
-    assert llm_client.reconcile_actions([], []) == []
+    assert llm_client.reconcile_actions([], []) == ([], set())
+
+
+# --- finish_reason "length": halve and retry --------------------------------
+
+def _uids_in_prompt(user_prompt):
+    return re.findall(r"UID: (\d+)", user_prompt)
+
+
+def test_triage_length_halves_batch_and_retries(monkeypatch):
+    calls = []
+
+    def fake_post(system_prompt, user_prompt):
+        calls.append(user_prompt)
+        uids = _uids_in_prompt(user_prompt)
+        if len(uids) > 2:
+            return "", "length"
+        return json.dumps([
+            {"folder": "INBOX", "uid": u, "decision": "track",
+             "priority": "normal", "reason": "r"} for u in uids]), "stop"
+
+    monkeypatch.setattr(llm_client, "_llm_post", fake_post)
+    decisions = llm_client.triage_emails([_email(i) for i in (1, 2, 3, 4)])
+    assert set(decisions) == {("INBOX", str(i)) for i in (1, 2, 3, 4)}
+    # 1 truncated call for 4 + 2 successful calls for halves of 2.
+    assert len(calls) == 3
+
+
+def test_triage_single_email_length_left_undecided(monkeypatch):
+    monkeypatch.setattr(llm_client, "_llm_post", lambda s, u: ("", "length"))
+    # No decision recorded for the email (the worker records review);
+    # crucially this does not raise.
+    assert llm_client.triage_emails([_email(7)]) == {}
+
+
+def test_reconcile_length_halves_batch_and_retries(monkeypatch):
+    calls = []
+
+    def fake_post(system_prompt, user_prompt):
+        calls.append(user_prompt)
+        uids = _uids_in_prompt(user_prompt)
+        if len(uids) > 2:
+            return "", "length"
+        return json.dumps([
+            {"op": "add", "title": f"T{u}", "priority": "normal",
+             "source_folder": "INBOX", "source_uid": u} for u in uids]), "stop"
+
+    monkeypatch.setattr(llm_client, "_llm_post", fake_post)
+    actions, too_long = llm_client.reconcile_actions(
+        [_email(i) for i in (1, 2, 3, 4)], [], today=date(2026, 1, 15))
+    assert too_long == set()
+    assert {a["source_uid"] for a in actions} == {"1", "2", "3", "4"}
+    assert len(calls) == 3
+
+
+def test_reconcile_single_email_length_reported_too_long(monkeypatch):
+    monkeypatch.setattr(llm_client, "_llm_post", lambda s, u: ("", "length"))
+    actions, too_long = llm_client.reconcile_actions(
+        [_email(7)], [], today=date(2026, 1, 15))
+    assert actions == []
+    assert too_long == {("INBOX", "7")}

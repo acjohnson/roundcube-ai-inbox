@@ -960,6 +960,24 @@ def _apply_actions_cur(cur, actions, user_id, folder, valid_item_ids, batch_uids
             valid_ids.add(normalized)
     batch = _batch_pairs(batch_uids, folder)
 
+    # Snapshot of this user's active items by source email, taken BEFORE
+    # any action in this batch is applied. The add -> update conversion
+    # below may only match these pre-existing items (e.g. inserted by
+    # the plugin itself), each at most once: an item added earlier in
+    # this same batch is not a duplicate target for a later add, so
+    # several adds for one email create several items.
+    cur.execute(
+        """SELECT id, source_uid, source_folder FROM ai_inbox_items
+           WHERE user_id = %s AND status = 'active' ORDER BY id ASC""",
+        (user_id,),
+    )
+    existing_by_source = {}
+    for row in cur.fetchall():
+        if row["source_uid"] is not None:
+            key = (row["source_folder"] or folder, str(row["source_uid"]))
+            existing_by_source.setdefault(key, []).append(row["id"])
+    used_existing = set()
+
     for action in actions or []:
         if not isinstance(action, dict):
             log.warning("Skipping invalid action (not an object): %r", action)
@@ -995,20 +1013,19 @@ def _apply_actions_cur(cur, actions, user_id, folder, valid_item_ids, batch_uids
                 source_subject = None
             priority = _normalize_priority(action.get("priority"), "normal")
 
+            converted = False
             if source_uid is not None:
                 # The plugin may already have inserted an item for this
                 # very email (it writes items itself). Treat that like
-                # any other active item: update it instead of adding a
-                # second one for the same email.
-                cur.execute(
-                    """SELECT id FROM ai_inbox_items
-                       WHERE user_id = %s AND status = 'active'
-                         AND source_uid = %s AND source_folder = %s
-                       ORDER BY id ASC LIMIT 1""",
-                    (user_id, source_uid, source_folder),
-                )
-                existing = cur.fetchone()
-                if existing:
+                # any other active item: an add naming that email updates
+                # the pre-existing item -- but only items that existed
+                # before this batch, and each at most once, so a second
+                # add for the same email creates its own item instead of
+                # overwriting the first add's.
+                for existing_id in existing_by_source.get((source_folder, source_uid), []):
+                    if existing_id in used_existing:
+                        continue
+                    used_existing.add(existing_id)
                     cur.execute(
                         """UPDATE ai_inbox_items
                            SET title = %s, description = %s, due_date = %s,
@@ -1020,13 +1037,19 @@ def _apply_actions_cur(cur, actions, user_id, folder, valid_item_ids, batch_uids
                             due_date,
                             compute_due_bucket(due_date, today),
                             priority,
-                            existing["id"],
+                            existing_id,
                             user_id,
                         ),
                     )
                     if cur.rowcount:
                         counts["updated"] += 1
-                    continue
+                        converted = True
+                        break
+                    # Rowcount 0: the item was cancelled/completed
+                    # earlier in this batch; try the next pre-existing
+                    # item for this email, if any.
+            if converted:
+                continue
 
             cur.execute(
                 """INSERT INTO ai_inbox_items
