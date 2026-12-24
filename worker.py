@@ -629,14 +629,23 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
       after it the alert is firing again, so the first such email gets
       a new item from its subject (and triage priority) and later
       repeats share it. If the closing action has no known source,
-      the relying email is review.
+      the relying email is review. An update targeting the closed
+      item is settled the same way by position: at or before the
+      closing email it is kept and applied before the closer; after
+      it, it becomes an add from that email (keeping its title,
+      description, due_date and priority, else the email's subject),
+      or the email is treated as a repeat of the replacement item
+      when one already exists in this chunk. An update with no known
+      source is dropped when its item is closed here (its position
+      relative to the closer cannot be determined).
     - every tracked email ends covered, synthesized (always rules), or
       demoted to review in ``decisions`` with a reason. A final check
       enforces: any email still stored "track" must be named by a kept
-      add/update/cancel/complete, a kept none matching an item visible
-      at its position, or a kept none whose related email has a kept
-      add/update with its anchors visible there -- otherwise it
-      becomes review ("The LLM gave no action").
+      add/update/cancel/complete (an update only while its item is
+      still open at the email's position), a kept none matching an
+      item visible at its position, or a kept none whose related
+      email has a kept add/update with its anchors visible there --
+      otherwise it becomes review ("The LLM gave no action").
     """
     tracked_keys = [_email_key(e) for e in tracked_emails]
     tracked_set = set(tracked_keys)
@@ -1010,6 +1019,39 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
             return "unknown", set()
         return "none", set()
 
+    def _item_open_at(item_id, src):
+        """True when ``item_id`` (closed in this chunk, if at all) is
+        still open at email ``src``'s position: not closed here, or
+        closed at/after ``src``. An item closed only by a sourceless
+        action is never known-open."""
+        if item_id in closing_pos:
+            return src in position and position[src] <= closing_pos[item_id]
+        return item_id not in closing_unknown
+
+    def _try_rescue_repeat(key):
+        """A repeat demoted earlier may now point at an email that has
+        gained an add (a re-fire add, phase 3.5 or 3.6): let it share
+        that item. Returns True when rescued."""
+        for def_action, def_key, _def_rel in deferred_nones:
+            if def_key != key or _outcome_of(def_action) == "resolved":
+                continue
+            def_related = _related_of(
+                _action_related_key(def_action, by_uid), key)
+            if def_related is None:
+                continue
+            effective = def_related
+            while effective in alias:
+                effective = alias[effective]
+            if effective in add_keys:
+                covered.add(key)
+                del demoted[key]
+                kept.append(_stamp(def_action, key))
+                log.info("uid=%s folder=%r repeat now shares the item "
+                         "of uid=%s folder=%r added above; stored track",
+                         key[1], key[0], effective[1], effective[0])
+                return True
+        return False
+
     named_now = {
         _source_of(a) for a in kept
         if _source_of(a) is not None and _source_of(a) in tracked_set
@@ -1028,26 +1070,7 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
         if key in pair_skip or key in skip_resolved or key in named_now:
             continue
         if key in demoted:
-            # A repeat demoted earlier may now point at an email that
-            # gained an add above (a re-fire add): let it share that.
-            for def_action, def_key, _def_rel in deferred_nones:
-                if def_key != key or _outcome_of(def_action) == "resolved":
-                    continue
-                def_related = _related_of(
-                    _action_related_key(def_action, by_uid), key)
-                if def_related is None:
-                    continue
-                effective = def_related
-                while effective in alias:
-                    effective = alias[effective]
-                if effective in add_keys:
-                    covered.add(key)
-                    del demoted[key]
-                    kept.append(_stamp(def_action, key))
-                    log.info("uid=%s folder=%r repeat now shares the item "
-                             "of uid=%s folder=%r added above; stored track",
-                             key[1], key[0], effective[1], effective[0])
-                    break
+            _try_rescue_repeat(key)
             continue
         email_nones = kept_nones_by_key.get(key, [])
         if not email_nones:
@@ -1103,6 +1126,194 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
             log.warning("uid=%s folder=%r relies on an item closed in this "
                         "chunk by an unattributed action; recording as "
                         "review", key[1], key[0])
+
+    # Phase 3.6: updates targeting items closed within this chunk.
+    # Same position rule as phase 3.5: at/before the closing email
+    # the update is kept (and applied before the closer below);
+    # after it, the alert is firing again -- the update becomes an
+    # add from that email keeping its fields, unless a replacement
+    # item already exists in this chunk, in which case the email is
+    # a repeat of it. When the closing position is unknown
+    # (sourceless closer) the update is kept only if the email is
+    # otherwise covered; a sourceless update on a closed item is
+    # dropped (its position relative to the closer is unknowable).
+    def _kept_index(action):
+        for i, kept_action in enumerate(kept):
+            if kept_action is action:
+                return i
+        return None
+
+    def _forget_update(src, action):
+        entries = updates_by_key.get(src)
+        if not entries:
+            return
+        remaining = [(a, iid) for (a, iid) in entries if a is not action]
+        if remaining:
+            updates_by_key[src] = remaining
+        else:
+            del updates_by_key[src]
+
+    naming_counts = {}
+    for kept_action in kept:
+        count_src = _source_of(kept_action)
+        if count_src is not None and count_src in tracked_set \
+                and str(kept_action.get("op") or "").strip().lower() \
+                in ("add", "update", "cancel", "complete"):
+            naming_counts[count_src] = naming_counts.get(count_src, 0) + 1
+
+    update_entries = []
+    for kept_action in kept:
+        if str(kept_action.get("op") or "").strip().lower() != "update":
+            continue
+        upd_id = _normalize_item_id(kept_action.get("item_id"))
+        if upd_id is None:
+            continue
+        upd_src = _source_of(kept_action)
+        if upd_src is not None and upd_src not in tracked_set:
+            upd_src = None
+        update_entries.append((kept_action, upd_src, upd_id))
+
+    for upd_action, upd_src, upd_id in update_entries:
+        if upd_src is None:
+            if upd_id in closing_pos or upd_id in closing_unknown:
+                idx = _kept_index(upd_action)
+                if idx is not None:
+                    del kept[idx]
+                log.warning("Dropping sourceless update for item_id %s "
+                            "closed in this chunk (its position relative "
+                            "to the closer cannot be determined): %r",
+                            upd_id, upd_action)
+            continue
+        if upd_src in pair_skip or upd_src in skip_resolved:
+            continue  # stored skip either way; leave the update as-is
+        upd_pos = position[upd_src]
+        if upd_id in closing_pos and upd_pos > closing_pos[upd_id]:
+            holder = refire_by_item.get(upd_id)
+            idx = _kept_index(upd_action)
+            if idx is None:
+                continue
+            if holder is not None and holder != upd_src:
+                kept[idx] = {
+                    "op": "none",
+                    "source_folder": upd_src[0],
+                    "source_uid": upd_src[1],
+                    "related_folder": holder[0],
+                    "related_uid": holder[1],
+                    "related_outcome": "repeat",
+                    "reason": _reason_of(upd_action)
+                              or "Alert firing again; covered by the "
+                                 "replacement item",
+                }
+                _forget_update(upd_src, upd_action)
+                naming_counts[upd_src] -= 1
+                log.info("uid=%s folder=%r updates item %s after it was "
+                         "closed in this chunk; treating it as a repeat "
+                         "of the replacement item from uid=%s folder=%r",
+                         upd_src[1], upd_src[0], upd_id,
+                         holder[1], holder[0])
+            elif holder == upd_src or upd_src in add_keys:
+                # This email already holds the replacement item (its
+                # own kept add): no second item for the same firing.
+                del kept[idx]
+                _forget_update(upd_src, upd_action)
+                naming_counts[upd_src] -= 1
+                refire_by_item.setdefault(upd_id, upd_src)
+                log.info("uid=%s folder=%r updates item %s after it was "
+                         "closed in this chunk but already has its own "
+                         "item; dropping the update",
+                         upd_src[1], upd_src[0], upd_id)
+            else:
+                email = email_by_key[upd_src]
+                upd_title = upd_action.get("title")
+                new_action = {
+                    "op": "add",
+                    "title": upd_title.strip()
+                             if isinstance(upd_title, str) and upd_title.strip()
+                             else ((email.get("subject") or "").strip()
+                                   or "Untitled email"),
+                    "priority": _valid_priority(
+                        upd_action.get("priority"),
+                        decisions[upd_src].get("priority", "normal")),
+                    "source_folder": upd_src[0],
+                    "source_uid": upd_src[1],
+                    "source_subject": email.get("subject") or "",
+                }
+                if "description" in upd_action and (
+                        upd_action["description"] is None
+                        or isinstance(upd_action["description"], str)):
+                    new_action["description"] = upd_action["description"]
+                if "due_date" in upd_action:
+                    new_action["due_date"] = upd_action["due_date"]
+                kept[idx] = new_action
+                _forget_update(upd_src, upd_action)
+                add_keys.add(upd_src)
+                refire_by_item[upd_id] = upd_src
+                log.info("uid=%s folder=%r updates item %s after it was "
+                         "closed in this chunk; turning the update into "
+                         "an add from this email",
+                         upd_src[1], upd_src[0], upd_id)
+        elif upd_id in closing_unknown:
+            others = naming_counts.get(upd_src, 0) - 1
+            if others > 0 or kept_nones_by_key.get(upd_src):
+                continue  # otherwise covered; applied before the closer below
+            idx = _kept_index(upd_action)
+            if idx is not None:
+                del kept[idx]
+            _forget_update(upd_src, upd_action)
+            naming_counts[upd_src] -= 1
+            covered.discard(upd_src)
+            demoted.setdefault(upd_src,
+                               _reason_of(upd_action) or NO_ACTION_REASON)
+            log.warning("uid=%s folder=%r updates item %s closed in this "
+                        "chunk by an unattributed action; recording as "
+                        "review", upd_src[1], upd_src[0], upd_id)
+
+    # Repeats demoted earlier may now share an item created above
+    # (a converted update): re-check them.
+    for demoted_key in list(demoted):
+        if demoted_key not in pair_skip \
+                and demoted_key not in skip_resolved:
+            _try_rescue_repeat(demoted_key)
+
+    # Apply kept updates before the complete/cancel closing their
+    # item (updates at/before the closer, or position unknown),
+    # whatever order the LLM listed them in.
+    first_closer = {}
+    for kept_action in kept:
+        if str(kept_action.get("op") or "").strip().lower() \
+                in ("complete", "cancel"):
+            closer_id = _normalize_item_id(kept_action.get("item_id"))
+            if closer_id is not None and closer_id not in first_closer:
+                first_closer[closer_id] = kept_action
+    movable_by_item = {}
+    movable_ids = set()
+    for kept_action in kept:
+        if str(kept_action.get("op") or "").strip().lower() != "update":
+            continue
+        upd_id = _normalize_item_id(kept_action.get("item_id"))
+        if upd_id is None or upd_id not in first_closer:
+            continue
+        upd_src = _source_of(kept_action)
+        if upd_src is None or upd_src not in position:
+            continue
+        if upd_id in closing_unknown \
+                or position[upd_src] <= closing_pos.get(upd_id, -1):
+            movable_by_item.setdefault(upd_id, []).append(kept_action)
+            movable_ids.add(id(kept_action))
+    if movable_ids:
+        reordered = []
+        for kept_action in kept:
+            if id(kept_action) in movable_ids:
+                continue
+            if str(kept_action.get("op") or "").strip().lower() \
+                    in ("complete", "cancel"):
+                closer_id = _normalize_item_id(kept_action.get("item_id"))
+                if first_closer.get(closer_id) is kept_action:
+                    reordered.extend(movable_by_item.get(closer_id, []))
+            reordered.append(kept_action)
+        kept = reordered
+        log.info("Applying %d kept update(s) before the complete/cancel "
+                 "closing their item in this chunk", len(movable_ids))
 
     # Phase 4: suppress adds for firing emails paired with a resolution
     # (adds moved to a re-firing email now name that email, so they
@@ -1183,14 +1394,21 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
         if src is None:
             continue
         if op in ("add", "update", "cancel", "complete"):
+            if op == "update":
+                # An update only speaks for its email while its item
+                # is still open at that email's position (phase 3.6
+                # converts later ones; this is the backstop).
+                upd_id = _normalize_item_id(kept_action.get("item_id"))
+                if upd_id is not None and not _item_open_at(upd_id, src):
+                    continue
             named.add(src)
             if op == "add":
                 add_sources.add(src)
     # A none speaks for its email only when an anchor is visible at
     # the email's position: an item closed by a kept complete/cancel
     # in this chunk counts for emails up to the closing one, and not
-    # for emails after it (phase 3.5 synthesizes a replacement item
-    # for those; anything left over here is not valid coverage).
+    # for emails after it (phases 3.5/3.6 synthesize a replacement
+    # item for those; anything left over here is not valid coverage).
     valid_none = set()
     for kept_action in kept:
         if str(kept_action.get("op") or "").strip().lower() != "none":
