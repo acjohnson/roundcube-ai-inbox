@@ -1542,3 +1542,43 @@ def test_plugin_item_matched_once_second_add_creates_new_item(clean_db):
     assert items[plugin_item] == "Worker title A"  # pre-existing item updated
     assert "Worker title B" in items.values()      # second add inserted
     assert len(items) == 2
+
+
+def test_update_after_in_chunk_complete_leaves_one_active_item(clean_db):
+    """Spec example: an item is active; email 1 (none, item), email 2
+    (complete), email 3 (update) -- all in one chunk. The validator
+    turns email 3's update into an add (its item was already closed
+    in this chunk), so applying the kept actions leaves exactly one
+    active item -- the new one -- instead of a completed item plus
+    an update that matched no active row."""
+    alice = clean_db.seed_user("alice@example.com")
+    item_id = clean_db.add_item_raw(alice, "Disk full")
+
+    tracked = [
+        _decision_email(1, "INBOX", subject="FIRING: disk full"),
+        _decision_email(2, "INBOX", subject="RESOLVED: disk full"),
+        _decision_email(3, "INBOX", subject="FIRING: disk full"),
+    ]
+    decisions = {
+        worker._email_key(e): {"decision": "track", "priority": "normal",
+                               "reason": "r"}
+        for e in tracked}
+    actions = [
+        {"op": "none", "item_id": item_id, "source_uid": "1",
+         "reason": "Same alert still tracked"},
+        {"op": "complete", "item_id": item_id, "source_uid": "2"},
+        {"op": "update", "item_id": item_id, "source_uid": "3",
+         "title": "Disk full again", "priority": "high"},
+    ]
+    kept = worker._validate_reconcile_actions(
+        actions, tracked, db_module.get_active_items(alice), set(), decisions)
+
+    assert all(d["decision"] == "track" for d in decisions.values())
+    db_module.apply_actions_and_record_emails(
+        kept, tracked, alice, Config.IMAP_FOLDER,
+        valid_item_ids={item_id}, batch_uids={"1", "2", "3"}, today=TODAY)
+
+    assert clean_db.get_item(item_id)["status"] == "completed"
+    active = db_module.get_active_items(alice)
+    assert [i["title"] for i in active] == ["Disk full again"]
+    assert active[0]["priority"] == "high"
