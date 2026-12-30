@@ -104,9 +104,15 @@ everything from the same sender. Decisions made in the plugin about
 emails that had no row yet are saved in the `ai_inbox_examples`
 preference (up to 30, newest first); the worker merges them into the
 same 30-example budget (plugin entries first, so older rows cannot
-crowd them out) and, when a fetched email matches one — by Message-ID
-+ sender + subject, or by UID + folder when the entry has no
-Message-ID — records that decision directly with `user_decision`
+crowd them out) and, when a fetched email matches one, records that
+decision directly with `user_decision`: an entry with a Message-ID
+matches on the same Message-ID and subject plus either the same
+UID + folder or the same sender *address* (compared case-insensitively
+with the display name ignored, because the plugin and the worker
+format the `From` header differently — quoting, comments, encoding —
+and the worker can even lose the address entirely; two missing
+addresses never match), while an entry without a Message-ID matches
+on UID + folder.
 without asking the LLM. For `track` the plugin's item already exists,
 so no second item is created and a completed/cancelled one is never
 reopened. Email content is untrusted: triage is

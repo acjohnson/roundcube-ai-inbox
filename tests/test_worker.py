@@ -1163,7 +1163,7 @@ def test_plugin_track_decision_adds_no_second_item(harness):
 
 def test_plugin_entry_matches_email_moved_to_another_folder(harness):
     """An entry saved for INBOX uid 5 matches the same message now in
-    Alert uid 77 via Message-ID + sender + subject."""
+    Alert uid 77 via Message-ID + subject + sender address."""
     fake_db, state = harness
     _set_settings(fake_db, folders=["INBOX", "Alert"])
     _set_plugin_examples(fake_db, [
@@ -1179,6 +1179,72 @@ def test_plugin_entry_matches_email_moved_to_another_folder(harness):
     recorded = _recorded_by_key(fake_db)
     assert recorded[("Alert", "77")]["decision"] == "skip"
     assert recorded[("Alert", "77")]["user_decision"] == "skip"
+
+
+def _worker_sender(from_header):
+    """The sender string the worker's real IMAP parser
+    (``imap_client._parse_email``) produces for a raw From header."""
+    raw = (f"From: {from_header}\r\nSubject: Hello\r\n"
+           f"Message-ID: <moved@x>\r\n\r\nbody\r\n").encode()
+    parsed = worker.imap_client._parse_email({"77": {"RFC822": raw}}, "77")
+    return parsed["sender"]
+
+
+def _moved_email(sender):
+    return make_email(77, folder="Alert", message_id="<moved@x>",
+                      subject="Hello", sender=sender)
+
+
+def _plugin_entry(**overrides):
+    entry = {"decision": "skip", "sender": "Ops <o@x>", "subject": "Hello",
+             "message_id": "<moved@x>", "uid": "5", "folder": "INBOX"}
+    entry.update(overrides)
+    return worker._parse_plugin_examples([entry])[0]
+
+
+def test_plugin_match_survives_from_formatting_differences():
+    """The plugin and the worker format the same From header
+    differently (quotes dropped/added, RFC 2047 decoded), so a
+    Message-ID entry matches after a folder move on the sender
+    *address*, not the full header text."""
+    cases = [
+        # (raw header, plugin's stored text)
+        ('"Grafana Alerts" <alerts@example.com>',
+         '"Grafana Alerts" <alerts@example.com>'),
+        ("A.B. Shop <s@x.de>", "A.B. Shop <s@x.de>"),
+        ("=?UTF-8?Q?Acme=2C_Inc?= <a@x.de>", "Acme, Inc <a@x.de>"),
+    ]
+    for raw_from, plugin_sender in cases:
+        worker_sender = _worker_sender(raw_from)
+        assert worker_sender != plugin_sender  # formatting really differs
+        entry = _plugin_entry(sender=plugin_sender)
+        # The entry is for INBOX uid 5; the email has moved to
+        # Alert uid 77, so only the address path can match.
+        assert worker._plugin_entry_matches(
+            entry, _moved_email(worker_sender)), plugin_sender
+
+
+def test_plugin_match_bob_comment_sender_needs_same_uid_and_folder():
+    """The worker's parser reduces "Bob [Acme] <b@x.de>" to just
+    "Bob" -- no address at all -- so that entry can only match via
+    the same uid + folder; two missing addresses never match."""
+    worker_sender = _worker_sender("Bob [Acme] <b@x.de>")
+    assert worker_sender == "Bob"
+    same_place = _plugin_entry(sender="Bob [Acme] <b@x.de>",
+                               uid="77", folder="Alert")
+    assert worker._plugin_entry_matches(
+        same_place, _moved_email(worker_sender))
+    moved = _plugin_entry(sender="Bob [Acme] <b@x.de>")
+    assert not worker._plugin_entry_matches(
+        moved, _moved_email(worker_sender))
+
+
+def test_plugin_different_address_same_message_id_does_not_match():
+    """Same Message-ID and subject after a move, but a different
+    sender address: not the email the user decided on."""
+    entry = _plugin_entry(sender="Alice <alice@x.de>")
+    email = _moved_email(_worker_sender("Mallory <mallory@x.de>"))
+    assert not worker._plugin_entry_matches(entry, email)
 
 
 def test_plugin_entry_with_wrong_subject_falls_through_to_llm(harness):

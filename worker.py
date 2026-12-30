@@ -1,9 +1,11 @@
 import logging
+import re
 import signal
 import subprocess
 import sys
 import time
 from datetime import timezone
+from email.utils import parseaddr
 
 import db
 import imap_client
@@ -464,10 +466,30 @@ def _moved_copy_decision(original=None):
 
 
 def _plugin_match_text(value):
-    """Sender/subject comparison form for saved plugin decisions:
+    """Subject comparison form for saved plugin decisions:
     whitespace-collapsed and case-folded (the plugin's stored header
     text may differ from the worker's in case/quoting details)."""
     return " ".join(str(value or "").split()).casefold()
+
+
+def _sender_address(text):
+    """The email address in a From header value, case-folded, or
+    None when there is none. The plugin and the worker format the
+    same From header differently (quoting, comments, RFC 2047
+    decoding -- the worker can even lose the address entirely), so
+    saved decisions compare addresses, never the full text."""
+    if not text:
+        return None
+    text = str(text)
+    addr = parseaddr(text)[1].strip()
+    if "@" not in addr:
+        # parseaddr chokes on e.g. "Bob [Acme] <b@x.de>" (brackets);
+        # fall back to the angle-bracketed address.
+        match = re.search(r"<([^<>]+)>", text)
+        if match:
+            addr = match.group(1).strip()
+    addr = addr.casefold()
+    return addr if "@" in addr else None
 
 
 def _parse_plugin_examples(raw):
@@ -521,19 +543,29 @@ def _parse_plugin_examples(raw):
 
 
 def _plugin_entry_matches(entry, email):
-    """True when a saved plugin decision entry is about this email:
-    by Message-ID + sender + subject when the entry has a
-    Message-ID (folder moves don't matter), else by uid + folder."""
+    """True when a saved plugin decision entry is about this email.
+
+    With a Message-ID: same Message-ID and subject, plus either the
+    same uid + folder or the same sender address (case-insensitive,
+    display name ignored -- the plugin and the worker format the
+    From header differently). Two missing addresses never match.
+    Without a Message-ID: same uid + folder."""
     if entry.get("message_id"):
         email_mid = _norm_message_id(email.get("message_id"))
-        return (
-            email_mid is not None
-            and email_mid == entry["message_id"]
-            and _plugin_match_text(email.get("sender"))
-            == _plugin_match_text(entry.get("sender"))
-            and _plugin_match_text(email.get("subject"))
-            == _plugin_match_text(entry.get("subject"))
-        )
+        if email_mid is None or email_mid != entry["message_id"]:
+            return False
+        if (_plugin_match_text(email.get("subject"))
+                != _plugin_match_text(entry.get("subject"))):
+            return False
+        email_folder = str(email.get("folder") or Config.IMAP_FOLDER)
+        if (entry.get("uid") is not None
+                and entry.get("folder") is not None
+                and entry["uid"] == str(email.get("uid"))
+                and entry["folder"] == email_folder):
+            return True
+        entry_addr = _sender_address(entry.get("sender"))
+        email_addr = _sender_address(email.get("sender"))
+        return entry_addr is not None and entry_addr == email_addr
     if entry.get("uid") is None or entry.get("folder") is None:
         return False
     email_folder = str(email.get("folder") or Config.IMAP_FOLDER)
