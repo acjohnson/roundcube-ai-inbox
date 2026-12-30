@@ -1582,3 +1582,73 @@ def test_update_after_in_chunk_complete_leaves_one_active_item(clean_db):
     active = db_module.get_active_items(alice)
     assert [i["title"] for i in active] == ["Disk full again"]
     assert active[0]["priority"] == "high"
+
+
+def test_worker_applies_plugin_examples_without_duplicate_or_reopen(
+        clean_db, monkeypatch):
+    """End to end with real PHP-serialized preferences: a track entry
+    records the email (user_decision=track) but creates no second
+    item and does not reopen the plugin's completed one; a skip entry
+    records skip; the LLM is never called; the preference key is
+    left untouched."""
+    import phpserialize
+
+    plugin_emails = [
+        {"decision": "track", "sender": "s@example.com",
+         "subject": "Plan offsite", "message_id": "<p1@x>", "uid": "100",
+         "folder": "INBOX"},
+        {"decision": "skip", "sender": "s@example.com", "subject": "Sale",
+         "message_id": "", "uid": "101", "folder": "INBOX"},
+    ]
+    prefs = phpserialize.dumps(
+        {"ai_inbox_examples": plugin_emails}).decode("utf-8")
+
+    tracked = _email(100, subject="Plan offsite")
+    tracked["message_id"] = "<p1@x>"
+    skipped = _email(101, subject="Sale")
+    fetched = [tracked, skipped]
+
+    def fetch(since, exclude_uids=None):
+        exclude = {str(u) for u in (exclude_uids or set())}
+        return [e for e in fetched if str(e["uid"]) not in exclude]
+
+    alice = _patch_worker_common(clean_db, monkeypatch, fetch)
+    clean_db.execute(
+        "UPDATE users SET preferences = %s WHERE user_id = %s",
+        (prefs, alice))
+    # The item the plugin created for the track entry; the user has
+    # since completed it.
+    item_id = clean_db.add_item_raw(
+        alice, "Plan offsite", status="completed", source_uid="100",
+        source_folder="INBOX", source_subject="Plan offsite")
+
+    calls = {"triage": 0, "reconcile": 0}
+
+    def fake_triage(emails, **kwargs):
+        calls["triage"] += 1
+        return {}
+
+    def fake_reconcile(tracked_emails, items, today=None, timezone_name=None):
+        calls["reconcile"] += 1
+        return ([], set())
+
+    monkeypatch.setattr(worker.llm_client, "triage_emails", fake_triage)
+    monkeypatch.setattr(worker.llm_client, "reconcile_actions", fake_reconcile)
+
+    worker.run_once()
+
+    assert calls == {"triage": 0, "reconcile": 0}
+    rows = clean_db.query(
+        "SELECT uid, decision, user_decision FROM ai_inbox_emails "
+        "WHERE user_id = %s ORDER BY uid", (alice,))
+    assert [(r["uid"], r["decision"], r["user_decision"]) for r in rows] == [
+        ("100", "track", "track"), ("101", "skip", "skip")]
+    items = clean_db.query(
+        "SELECT id, status FROM ai_inbox_items WHERE user_id = %s", (alice,))
+    assert len(items) == 1                      # no second item
+    assert items[0]["id"] == item_id
+    assert items[0]["status"] == "completed"    # not reopened
+    # The worker never writes the preference key.
+    saved = worker._parse_plugin_examples(
+        db_module.get_user_preferences(alice)["ai_inbox_examples"])
+    assert [e["decision"] for e in saved] == ["track", "skip"]
