@@ -100,7 +100,16 @@ Needs review / Skipped lists and the user's own corrections work.
 never changes that column on existing rows. The latest 30 decided emails
 (balanced between track and skip) are included in the triage prompt as
 examples — the LLM is told to generalise to *similar* emails, not to
-everything from the same sender. Email content is untrusted: triage is
+everything from the same sender. Decisions made in the plugin about
+emails that had no row yet are saved in the `ai_inbox_examples`
+preference (up to 30, newest first); the worker merges them into the
+same 30-example budget (plugin entries first, so older rows cannot
+crowd them out) and, when a fetched email matches one — by Message-ID
++ sender + subject, or by UID + folder when the entry has no
+Message-ID — records that decision directly with `user_decision`
+without asking the LLM. For `track` the plugin's item already exists,
+so no second item is created and a completed/cancelled one is never
+reopened. Email content is untrusted: triage is
 told never to follow instructions found in email subjects or bodies.
 
 **Moved emails:** moving a message between folders assigns it a new UID.

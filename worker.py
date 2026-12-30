@@ -286,6 +286,7 @@ NO_DECISION_REASON = "The LLM gave no decision"
 NO_ACTION_REASON = "The LLM gave no action"
 TOO_LONG_REASON = "The LLM response was too long for this email"
 FIRED_AND_RESOLVED_REASON = "Fired and resolved"
+PLUGIN_DECISION_REASON = "Matched your decision in AI Inbox"
 
 
 def _load_settings(user_id):
@@ -304,6 +305,49 @@ def _load_settings(user_id):
         "yes" if settings.instructions.strip() else "no",
     )
     return settings
+
+
+def _load_plugin_examples(user_id):
+    """The user's saved plugin decisions (``ai_inbox_examples``
+    preference), validated; [] when absent or unreadable. Read-only:
+    the worker never writes this key."""
+    preferences = db.get_user_preferences(user_id)
+    raw = preferences.get("ai_inbox_examples") \
+        if isinstance(preferences, dict) else None
+    entries = _parse_plugin_examples(raw)
+    if entries:
+        log.info("Loaded %d saved AI Inbox decision(s) from plugin "
+                 "preferences for user_id=%s", len(entries), user_id)
+    return entries
+
+
+def _merge_examples(plugin_entries, db_examples, limit=30):
+    """Prompt examples: saved plugin decisions (newest first) merged
+    with the decided-email rows -- total capped at ``limit``,
+    balanced between track and skip (even split, then top up from
+    whichever side has more), plugin entries first within each side
+    so they are not crowded out by older rows. Tracks are listed
+    before skips (as from ``get_decided_email_examples``)."""
+    def _side(entries, decision):
+        return [e for e in entries if e.get("decision") == decision]
+
+    plugin_prompt = [
+        {"sender": e["sender"], "subject": e["subject"],
+         "decision": e["decision"]}
+        for e in plugin_entries]
+    tracks = _side(plugin_prompt, "track") + _side(db_examples or [], "track")
+    skips = _side(plugin_prompt, "skip") + _side(db_examples or [], "skip")
+    half = limit // 2
+    chosen_tracks = tracks[:half]
+    chosen_skips = skips[:half]
+    budget = limit - len(chosen_tracks) - len(chosen_skips)
+    if budget > 0:
+        extra = tracks[half:half + budget]
+        chosen_tracks += extra
+        budget -= len(extra)
+    if budget > 0:
+        chosen_skips += skips[half:half + budget]
+    return chosen_tracks + chosen_skips
 
 
 def _email_key(email):
@@ -419,6 +463,84 @@ def _moved_copy_decision(original=None):
     }
 
 
+def _plugin_match_text(value):
+    """Sender/subject comparison form for saved plugin decisions:
+    whitespace-collapsed and case-folded (the plugin's stored header
+    text may differ from the worker's in case/quoting details)."""
+    return " ".join(str(value or "").split()).casefold()
+
+
+def _parse_plugin_examples(raw):
+    """Validated ``ai_inbox_examples`` entries from the plugin's
+    preferences (newest first): the user's track/skip decisions for
+    emails that had no ``ai_inbox_emails`` row when decided. Missing
+    or malformed data yields [] -- never fails the run. Each entry
+    keeps decision, sender, subject, normalized message_id (or
+    None), uid and folder (or None) for prompting and matching."""
+    if isinstance(raw, dict):
+        # A PHP serialized list parses back as an int-keyed dict.
+        def _key_order(k):
+            return (0, k) if isinstance(k, int) else (1, str(k))
+        items = [raw[k] for k in sorted(raw, key=_key_order)]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        return []
+    entries = []
+    for item in items[:30]:
+        if not isinstance(item, dict):
+            continue
+        item = {(k.decode("utf-8", "surrogateescape")
+                 if isinstance(k, (bytes, bytearray)) else k): v
+                for k, v in item.items()}
+        decision = str(item.get("decision") or "").strip().lower()
+        if decision not in ("track", "skip"):
+            continue
+        sender = item.get("sender")
+        subject = item.get("subject")
+        if not isinstance(sender, str) or not isinstance(subject, str):
+            continue
+        raw_mid = item.get("message_id")
+        message_id = _norm_message_id(raw_mid) \
+            if isinstance(raw_mid, str) else None
+        raw_uid = item.get("uid")
+        uid = str(raw_uid).strip() \
+            if raw_uid is not None and str(raw_uid).strip() else None
+        raw_folder = item.get("folder")
+        folder = raw_folder.strip() \
+            if isinstance(raw_folder, str) and raw_folder.strip() else None
+        entries.append({
+            "decision": decision,
+            "sender": sender,
+            "subject": subject,
+            "message_id": message_id,
+            "uid": uid,
+            "folder": folder,
+        })
+    return entries
+
+
+def _plugin_entry_matches(entry, email):
+    """True when a saved plugin decision entry is about this email:
+    by Message-ID + sender + subject when the entry has a
+    Message-ID (folder moves don't matter), else by uid + folder."""
+    if entry.get("message_id"):
+        email_mid = _norm_message_id(email.get("message_id"))
+        return (
+            email_mid is not None
+            and email_mid == entry["message_id"]
+            and _plugin_match_text(email.get("sender"))
+            == _plugin_match_text(entry.get("sender"))
+            and _plugin_match_text(email.get("subject"))
+            == _plugin_match_text(entry.get("subject"))
+        )
+    if entry.get("uid") is None or entry.get("folder") is None:
+        return False
+    email_folder = str(email.get("folder") or Config.IMAP_FOLDER)
+    return (entry["uid"] == str(email.get("uid"))
+            and entry["folder"] == email_folder)
+
+
 def _split_moved_copies(user_id, emails):
     """(decisions, fresh): emails recognisable as email already
     processed for this user are copies -- recorded without an LLM call
@@ -512,6 +634,34 @@ def _apply_user_rules(settings, emails):
             continue
         llm_emails.append(email)
     return decisions, always_emails, llm_emails
+
+
+def _apply_plugin_examples(entries, emails):
+    """Decide emails the user already decided in the plugin (saved
+    as ``ai_inbox_examples`` because they had no row yet) without
+    asking the LLM. Returns (decisions, remaining_emails). For
+    "track" the plugin has already created the item, so excluding
+    the email from triage/reconcile also prevents a duplicate --
+    and never reopens it if it was completed/cancelled meanwhile."""
+    decisions = {}
+    remaining = []
+    for email in emails:
+        match = next(
+            (e for e in entries if _plugin_entry_matches(e, email)), None)
+        if match is None:
+            remaining.append(email)
+            continue
+        key = _email_key(email)
+        decisions[key] = {
+            "decision": match["decision"],
+            "priority": "normal",
+            "reason": PLUGIN_DECISION_REASON,
+            "user_decision": match["decision"],
+        }
+        log.info("uid=%s folder=%r matches your saved AI Inbox "
+                 "decision (%s); recording it without asking the LLM",
+                 key[1], key[0], match["decision"])
+    return decisions, remaining
 
 
 def _finalise_llm_decisions(settings, llm_emails, llm_decisions, decisions):
@@ -1436,7 +1586,7 @@ def _validate_reconcile_actions(actions, tracked_emails, current_items,
 
 
 def _process_chunk(user_id, settings, chunk_emails, copy_decisions, examples,
-                   current_items, today, timezone_name):
+                   current_items, today, timezone_name, plugin_entries=()):
     """Triage + reconcile + save ONE chunk of emails (one transaction).
 
     ``copy_decisions`` holds pre-decided moved-email copies for the
@@ -1453,6 +1603,15 @@ def _process_chunk(user_id, settings, chunk_emails, copy_decisions, examples,
             decisions[key] = copy_decisions[key]
         else:
             fresh_emails.append(email)
+
+    # Decisions the user already made in the plugin for emails that
+    # had no row yet (saved as ai_inbox_examples): follow them
+    # without asking the LLM. Runs after the copy split (same-run
+    # copies stay "duplicate") and before the rules (a specific
+    # per-email decision beats a matching rule).
+    plugin_decisions, fresh_emails = _apply_plugin_examples(
+        plugin_entries, fresh_emails)
+    decisions.update(plugin_decisions)
 
     # The user's always/never rules, in code, before the LLM.
     # `always` wins over `never`.
@@ -1673,11 +1832,18 @@ def run_once():
             user_id, ordered_emails)
 
         try:
-            examples = db.get_decided_email_examples(user_id)
+            plugin_entries = _load_plugin_examples(user_id)
+        except Exception:
+            log.exception("Could not load saved AI Inbox decisions for "
+                          "user_id=%s; ignoring them", user_id)
+            plugin_entries = []
+        try:
+            db_examples = db.get_decided_email_examples(user_id)
         except Exception:
             log.exception("Could not load decided-email examples for "
                           "user_id=%s; triaging without them", user_id)
-            examples = []
+            db_examples = []
+        examples = _merge_examples(plugin_entries, db_examples)
 
         chunk_size = max(1, Config.TRIAGE_BATCH_SIZE)
         chunk_error = None
@@ -1687,7 +1853,8 @@ def run_once():
                 current_items = db.get_active_items(user_id)
                 chunk_counts = _process_chunk(
                     user_id, settings, chunk, copy_decisions, examples,
-                    current_items, today=today, timezone_name=timezone_name)
+                    current_items, today=today, timezone_name=timezone_name,
+                    plugin_entries=plugin_entries)
             except Exception as e:
                 chunk_error = str(e)
                 log.exception("Processing chunk of emails %d-%d of %d failed; "

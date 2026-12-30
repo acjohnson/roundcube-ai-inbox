@@ -1081,6 +1081,172 @@ def test_same_email_in_two_folders_same_run_one_is_duplicate(harness):
     assert recorded[("Alert", "51")]["user_decision"] is None
 
 
+def _set_plugin_examples(fake_db, entries):
+    fake_db.preferences = {**fake_db.preferences,
+                           "ai_inbox_examples": entries}
+
+
+def test_plugin_examples_merged_into_triage_prompt(harness):
+    """Saved plugin decisions appear in the prompt examples ahead of
+    older decided rows, the total capped at 30 and balanced between
+    track and skip."""
+    fake_db, state = harness
+    _set_plugin_examples(fake_db, [
+        {"decision": "track", "sender": "Boss <b@x>",
+         "subject": "Plan offsite", "message_id": "<p1@x>",
+         "uid": "900", "folder": "INBOX"},
+        {"decision": "skip", "sender": "News <n@x>",
+         "subject": "Daily digest", "message_id": "",
+         "uid": "901", "folder": "INBOX"},
+    ])
+    fake_db.examples = (
+        [{"sender": f"T{i} <t@x>", "subject": f"Old track {i}",
+          "decision": "track"} for i in range(20)]
+        + [{"sender": f"S{i} <s@x>", "subject": f"Old skip {i}",
+            "decision": "skip"} for i in range(20)])
+    state["emails"] = [make_email(100)]
+
+    worker.run_once()
+
+    (call,) = state["triage_calls"]
+    examples = call["examples"]
+    assert len(examples) == 30
+    assert [e["decision"] for e in examples].count("track") == 15
+    assert [e["decision"] for e in examples].count("skip") == 15
+    tracks = [e for e in examples if e["decision"] == "track"]
+    skips = [e for e in examples if e["decision"] == "skip"]
+    assert tracks[0]["subject"] == "Plan offsite"   # not crowded out
+    assert skips[0]["subject"] == "Daily digest"
+    assert all(set(e) == {"sender", "subject", "decision"} for e in examples)
+
+
+def test_plugin_skip_decision_skips_llm_by_uid_and_folder(harness):
+    """No Message-ID in the entry: match on uid + folder, record the
+    user's skip (with user_decision), and never call the LLM."""
+    fake_db, state = harness
+    _set_plugin_examples(fake_db, [
+        {"decision": "skip", "sender": "Ads <a@x>", "subject": "Sale!",
+         "message_id": "", "uid": "100", "folder": "INBOX"}])
+    state["emails"] = [make_email(100, sender="Ads <a@x>", subject="Sale!")]
+
+    worker.run_once()
+
+    assert state["triage_calls"] == [] and state["reconcile_calls"] == []
+    assert _applied_actions(fake_db) == []
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[("INBOX", "100")]["decision"] == "skip"
+    assert recorded[("INBOX", "100")]["user_decision"] == "skip"
+
+
+def test_plugin_track_decision_adds_no_second_item(harness):
+    """The plugin already created the item when the user tracked the
+    email, so the worker records the decision but sends no add (and
+    never asks the LLM). Header matching tolerates case/whitespace
+    differences between the saved entry and the fetched email."""
+    fake_db, state = harness
+    _set_plugin_examples(fake_db, [
+        {"decision": "track", "sender": "Boss <b@x>",
+         "subject": "Plan offsite", "message_id": "<p1@x>",
+         "uid": "55", "folder": "INBOX"}])
+    state["emails"] = [make_email(100, message_id="<p1@x>",
+                                  sender="boss <b@x>",
+                                  subject="Plan  offsite")]
+
+    worker.run_once()
+
+    assert state["triage_calls"] == [] and state["reconcile_calls"] == []
+    assert _applied_actions(fake_db) == []
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[("INBOX", "100")]["decision"] == "track"
+    assert recorded[("INBOX", "100")]["user_decision"] == "track"
+
+
+def test_plugin_entry_matches_email_moved_to_another_folder(harness):
+    """An entry saved for INBOX uid 5 matches the same message now in
+    Alert uid 77 via Message-ID + sender + subject."""
+    fake_db, state = harness
+    _set_settings(fake_db, folders=["INBOX", "Alert"])
+    _set_plugin_examples(fake_db, [
+        {"decision": "skip", "sender": "Ops <o@x>", "subject": "Deploy done",
+         "message_id": "<moved@x>", "uid": "5", "folder": "INBOX"}])
+    state["emails"] = [make_email(77, folder="Alert",
+                                  message_id="<moved@x>",
+                                  sender="Ops <o@x>", subject="Deploy done")]
+
+    worker.run_once()
+
+    assert state["triage_calls"] == []
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[("Alert", "77")]["decision"] == "skip"
+    assert recorded[("Alert", "77")]["user_decision"] == "skip"
+
+
+def test_plugin_entry_with_wrong_subject_falls_through_to_llm(harness):
+    """Message-ID alone is not enough: a different subject means a
+    different email (or a reused ID), so the LLM decides as usual."""
+    fake_db, state = harness
+    _set_plugin_examples(fake_db, [
+        {"decision": "skip", "sender": "Ops <o@x>", "subject": "Deploy done",
+         "message_id": "<moved@x>", "uid": "5", "folder": "INBOX"}])
+    state["emails"] = [make_email(77, message_id="<moved@x>",
+                                  sender="Ops <o@x>", subject="Deploy done!")]
+    state["triage_map"] = {("INBOX", "77"): {"decision": "skip",
+                                             "priority": "low",
+                                             "reason": "FYI"}}
+
+    worker.run_once()
+
+    (call,) = state["triage_calls"]
+    assert [e["uid"] for e in call["emails"]] == ["77"]
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[("INBOX", "77")].get("user_decision") is None
+
+
+def test_malformed_plugin_examples_are_ignored(harness):
+    """Missing/malformed ai_inbox_examples never fail the run; only
+    well-formed entries are used (as prompt examples and matches)."""
+    fake_db, state = harness
+    _set_plugin_examples(fake_db, [
+        "junk",
+        {"decision": "maybe", "sender": "A <a@x>", "subject": "Hi"},
+        {"decision": "skip"},                                   # no headers
+        {"decision": "track", "sender": 42, "subject": "Hi"},   # wrong types
+        {"decision": "skip", "sender": "A <a@x>", "subject": "Hi",
+         "message_id": None, "uid": "999", "folder": "INBOX"},  # valid, no match
+    ])
+    state["emails"] = [make_email(100)]
+    state["triage_map"] = {("INBOX", "100"): {"decision": "skip",
+                                             "priority": "low",
+                                             "reason": "FYI"}}
+
+    worker.run_once()
+
+    (call,) = state["triage_calls"]
+    assert call["examples"] == [
+        {"sender": "A <a@x>", "subject": "Hi", "decision": "skip"}]
+    recorded = _recorded_by_key(fake_db)
+    assert recorded[("INBOX", "100")]["decision"] == "skip"
+    assert recorded[("INBOX", "100")].get("user_decision") is None
+
+
+def test_parse_plugin_examples_tolerates_anything():
+    assert worker._parse_plugin_examples(None) == []
+    assert worker._parse_plugin_examples("nope") == []
+    assert worker._parse_plugin_examples({"decision": "skip"}) == []
+    assert worker._parse_plugin_examples([1, None, "x"]) == []
+    entries = worker._parse_plugin_examples([
+        {"decision": " Track ", "sender": "B <b@x>", "subject": "S",
+         "message_id": "plain@x", "uid": 12, "folder": "INBOX"}])
+    assert entries == [{"decision": "track", "sender": "B <b@x>",
+                        "subject": "S", "message_id": "plain@x",
+                        "uid": "12", "folder": "INBOX"}]
+    # A PHP serialized list parses back as an int-keyed dict.
+    as_php = worker._parse_plugin_examples(
+        {1: {"decision": "skip", "sender": "A <a@x>", "subject": "Two"},
+         0: {"decision": "track", "sender": "B <b@x>", "subject": "One"}})
+    assert [e["subject"] for e in as_php] == ["One", "Two"]
+
+
 def test_missing_llm_decision_is_still_recorded_as_review(harness):
     fake_db, state = harness
     state["emails"] = [make_email(100), make_email(101)]
