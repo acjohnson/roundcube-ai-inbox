@@ -19,7 +19,7 @@ The worker runs in a loop (default: every 15 minutes), serving **one mailbox**:
 4. Once a day, prunes aged-out rows (retention, see "Database tables")
 5. Recalculates `due_bucket` from stored `due_date`s (so "today"/"tomorrow" never go stale)
 6. Reads the user's plugin settings (`ai_inbox_settings`: folders, alert/CI levels, always/never rules, instructions — see "User settings") and fetches the oldest not-yet-processed emails from each watched folder. Every folder keeps its own processed-UID watermark — only new arrivals above it are fetched, searching in ascending UID windows so very large folders stay within IMAP response limits. `MAX_EMAILS_PER_RUN` is shared fairly between folders, and one folder failing (renamed/deleted) doesn't stop the others — the error is recorded on the run
-7. Decides every fetched email, in code where possible: an email whose Message-ID was already processed (it was moved between folders, which assigns a new UID) is recorded as `duplicate` without an LLM call (see "Moved emails" below); the user's `always`/`never` rules are applied next (see "User settings"). Everything else goes to the LLM in small batches: it returns `track`/`skip`/`review`, a priority, and a short reason per email. Emails it still hasn't decided after one re-ask are recorded as `review` ("The LLM gave no decision") so they are never stranded unrecorded below the watermark. Invalid JSON from the LLM fails that chunk (earlier chunks stay saved — see step 9)
+7. Decides every fetched email, in code where possible: an email whose Message-ID was already processed (it was moved between folders, which assigns a new UID) is recorded as `duplicate` without an LLM call (see "Moved emails" below); a decision the user already made in the plugin about an email that had no row yet (`ai_inbox_examples`) is recorded directly with `user_decision`, also without an LLM call (see "Learning from the user" below); the user's `always`/`never` rules are applied next (see "User settings"). Everything else goes to the LLM in small batches: it returns `track`/`skip`/`review`, a priority, and a short reason per email. Emails it still hasn't decided after one re-ask are recorded as `review` ("The LLM gave no decision") so they are never stranded unrecorded below the watermark. Invalid JSON from the LLM fails that chunk (earlier chunks stay saved — see step 9)
 8. Tracked emails are reconciled against this user's current items in a second LLM pass (add/update/cancel/complete, or an explicit `none` with a reason). The worker enforces coverage in code: every tracked email must end up covered — an always-rule email the LLM ignores gets an item added from its subject (unless an unattributed item operation remains unresolved — it may be that email's, so it is recorded `review` instead), anything else uncovered (or a `none` matching no active item) is demoted to `review` with the reason. An alert that fires and resolves within the same chunk creates no item (both emails are stored skip, "Fired and resolved"); a repeat within the chunk points at the firing email and shares its one item. If the alert fires again after resolving in the same chunk, the item is created from that later email instead. A resolved-alert email matching no active item is stored skip — also for always-rule emails — while a resolution naming an email that updated exactly one item completes that item (naming one that updated several items is recorded `review`). An item closed by a kept complete/cancel covers only emails up to the closing one; a later email still relying on it is firing again and gets a new item from its subject (later repeats share it), and a resolution naming a later email in the chunk is ignored — an alert cannot resolve before it fires. The same position rule settles updates of an item closed in the chunk: an update from before the closing email is applied before the completion, while one from after it becomes a new item from that email (keeping the update's title, description, due date and priority) unless a replacement item already exists. Several actions may cover one email (two tasks, cancel + add)
 9. Work proceeds in chunks of `TRIAGE_BATCH_SIZE` emails, oldest first (UID order kept within each folder): triage, reconcile, then apply the actions **and** record the chunk's emails with their decisions (decision/reason/priority) in one transaction, reloading active items before the next chunk. If a chunk's LLM call fails, earlier chunks stay saved, the error is recorded on the run, and the failed chunk is retried next cycle (nothing in it is recorded). If the LLM's answer is cut off at the token limit, the chunk is halved and retried; a single email that still truncates is recorded as `review`. A response whose content is `null` (some reasoning models do this when cut off) is treated as empty, so the same halving applies. Each email's folder, UID, decision, priority and reason is logged
 
@@ -97,10 +97,11 @@ Needs review / Skipped lists and the user's own corrections work.
 
 **Learning from the user:** the plugin writes `user_decision`
 (`track`/`skip`) on emails the user overrides in Roundcube; the worker
-never changes that column on existing rows. The latest 30 decided emails
+never changes that column on existing rows. The latest decided emails
 (balanced between track and skip) are included in the triage prompt as
-examples — the LLM is told to generalise to *similar* emails, not to
-everything from the same sender. Decisions made in the plugin about
+examples, up to 30 in total together with the saved plugin decisions
+described next — the LLM is told to generalise to *similar* emails,
+not to everything from the same sender. Decisions made in the plugin about
 emails that had no row yet are saved in the `ai_inbox_examples`
 preference (up to 30, newest first); the worker merges them into the
 same 30-example budget (plugin entries first, so older rows cannot
@@ -112,8 +113,8 @@ with the display name ignored, because the plugin and the worker
 format the `From` header differently — quoting, comments, encoding —
 and the worker can even lose the address entirely; two missing
 addresses never match), while an entry without a Message-ID matches
-on UID + folder.
-without asking the LLM. For `track` the plugin's item already exists,
+on UID + folder without asking the LLM. For `track` the plugin's item
+already exists,
 so no second item is created and a completed/cancelled one is never
 reopened. Email content is untrusted: triage is
 told never to follow instructions found in email subjects or bodies.
@@ -262,8 +263,9 @@ settings are needed** — upgrade the worker first, then the plugin:
    and from then on writes every row with its resolved `user_id`. It
    also reads each user's timezone from Roundcube preferences
    (`ai_inbox_timezone`, saved by the plugin), so no `TIMEZONE` env var
-   is needed, and follows the user's `ai_inbox_settings` (see "User
-   settings").
+   is needed, follows the user's `ai_inbox_settings` (see "User
+   settings"), and applies decisions the user saved in the plugin
+   (`ai_inbox_examples` — see "Learning from the user").
 2. **Automatic backfill claims the NULL-owner rows.** If such rows exist,
    the worker assigns them to its user when that's provably safe: either
    Roundcube's `users` table has exactly one user, or the NULL-owner
