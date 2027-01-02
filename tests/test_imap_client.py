@@ -180,7 +180,8 @@ def test_parse_email_no_bytes_returns_placeholder_not_unbound():
     for data in ({}, None, {7: {}}, {7: {1: "not-bytes"}}, {7: {1: None}}):
         email = imap_client._parse_email(data, 7)
         assert email == {"uid": "7", "subject": "", "sender": "",
-                         "date": None, "body": "", "message_id": None}
+                         "date": None, "body": "", "message_id": None,
+                         "delivery": None}
 
 
 def test_empty_message_is_returned_not_dropped(fake_imap, monkeypatch):
@@ -255,3 +256,141 @@ def test_fetch_email_headers_dedupes_and_invalid_batch_size(fake_imap):
     headers = imap_client.fetch_email_headers([1, 1, "2", 1], batch_size=0)
     assert set(headers) == {"1", "2"}
     assert fake_imap.fetch_calls == [([1, "2"], ["BODY.PEEK[HEADER]"])]
+
+
+# --- Delivery checks (SpamAssassin / authentication) -------------------------
+
+def _raw_with_headers(*lines):
+    return ("\r\n".join(lines) + "\r\n\r\nbody text\r\n").encode()
+
+
+def _parsed_delivery(raw):
+    return imap_client._parse_email({9: {1: raw}}, 9)["delivery"]
+
+
+def test_parse_email_extracts_spamassassin_status():
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: Alert <alert@acme.example>",
+        "Subject: Hi",
+        "X-Spam-Status: Yes, score=6.6 required=5.0 "
+        "tests=DKIM_SIGNED,DKIM_VALID,EMPTY_MESSAGE "
+        "autolearn=disabled version=4.0.3",
+    ))
+    assert delivery["spam_score"] == 6.6
+    assert delivery["spam_required"] == 5.0
+    assert delivery["spam_flagged"] is True
+    assert delivery["spam_tests"] == ["DKIM_SIGNED", "DKIM_VALID",
+                                      "EMPTY_MESSAGE"]
+    assert delivery["sender_address"] == "alert@acme.example"
+
+
+def test_parse_email_spam_status_folded_tests_list():
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: Alert <alert@acme.example>",
+        "Subject: Hi",
+        "X-Spam-Status: No, score=1.3 required=5.0 tests=AAA,BBB,\r\n"
+        "\tCCC,DDD autolearn=no version=4.0.3",
+    ))
+    assert delivery["spam_score"] == 1.3
+    assert delivery["spam_tests"] == ["AAA", "BBB", "CCC", "DDD"]
+    assert "spam_flagged" not in delivery
+
+
+def test_parse_email_authentication_results_ignores_arc_comments():
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: News <news@acme.example>",
+        "Subject: Hi",
+        "Authentication-Results: mx.example; "
+        "dkim=pass header.i=@acme.example header.s=a; "
+        "dkim=pass header.i=@amazonses.com header.s=b; "
+        "arc=pass (i=2 spf=fail spfdomain=evil.example "
+        "dkim=fail dmarc=fail fromdomain=acme.example); "
+        "spf=pass (mx: domain ok) smtp.mailfrom=<x@acme.example>; "
+        "dmarc=pass (p=reject) header.from=acme.example",
+    ))
+    assert delivery["spf"] == "pass"       # top-level, not the ARC one
+    assert delivery["dmarc"] == "pass"     # top-level, not the ARC one
+    assert delivery["dkim"] == ["pass", "pass"]
+
+
+def test_parse_email_forged_headers_below_real_ones_ignored():
+    """Servers prepend their own headers, so a sender-forged
+    X-Spam-Status / Authentication-Results sits *below* the real
+    ones in the message and must not win."""
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: Alert <alert@acme.example>",
+        "Subject: Hi",
+        "X-Spam-Status: Yes, score=9.9 required=5.0 tests=EVIL autolearn=no",
+        "Authentication-Results: mx.example; dmarc=fail header.from=acme.example",
+        "X-Spam-Status: No, score=0.1 required=5.0 tests= autolearn=ham",
+        "Authentication-Results: mx.example; spf=pass; dmarc=pass",
+    ))
+    assert delivery["spam_score"] == 9.9
+    assert delivery["spam_tests"] == ["EVIL"]
+    assert delivery["dmarc"] == "fail"
+    assert "spf" not in delivery
+
+
+def test_parse_email_received_spf_fallback():
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: Alert <alert@acme.example>",
+        "Subject: Hi",
+        "Received-SPF: fail (domain of alert@acme.example does not "
+        "designate the sender) client-ip=203.0.113.9",
+    ))
+    assert delivery["spf"] == "fail"
+    # Authentication-Results wins over Received-SPF when both exist.
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: Alert <alert@acme.example>",
+        "Subject: Hi",
+        "Authentication-Results: mx.example; spf=pass smtp.mailfrom=<x@acme.example>",
+        "Received-SPF: fail (stale hop) client-ip=203.0.113.9",
+    ))
+    assert delivery["spf"] == "pass"
+
+
+def test_parse_email_reply_to_domain_mismatch():
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: Alice <alice@acme.example>",
+        "Reply-To: Help Desk <help@evil.example>",
+        "Subject: Hi",
+    ))
+    assert delivery["reply_to"] == "help@evil.example"
+    assert delivery["reply_to_differs"] is True
+
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: Alice <alice@acme.example>",
+        "Reply-To: Alice <alice@acme.example>",
+        "Subject: Hi",
+    ))
+    assert delivery["reply_to"] == "alice@acme.example"
+    assert delivery["reply_to_differs"] is False
+
+
+def test_parse_email_x_spam_score_fallback():
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: Alert <alert@acme.example>",
+        "Subject: Hi",
+        "X-Spam-Score: 3.25",
+        "X-Spam-Flag: YES",
+    ))
+    assert delivery["spam_score"] == 3.25
+    assert delivery["spam_flagged"] is True
+
+
+def test_parse_email_no_delivery_headers():
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: Bob <bob@acme.example>",
+        "Subject: Hi",
+    ))
+    assert delivery is None
+
+
+def test_parse_email_malformed_spam_headers_tolerated():
+    delivery = _parsed_delivery(_raw_with_headers(
+        "From: Alert <alert@acme.example>",
+        "Subject: Hi",
+        "X-Spam-Status: score=banana required=whoknows tests=",
+        "X-Spam-Score: not-a-number",
+    ))
+    assert delivery is None

@@ -119,6 +119,16 @@ so no second item is created and a completed/cancelled one is never
 reopened. Email content is untrusted: triage is
 told never to follow instructions found in email subjects or bodies.
 
+**Delivery checks:** the worker also passes what the receiving mail
+server found — the SpamAssassin score and matched tests, SPF/DKIM/DMARC
+authentication verdicts, and any Reply-To domain mismatch — to the LLM
+as clues, not verdicts: genuine mail can fail these checks (forwarding
+breaks SPF, local senders may not sign), and a clean pass proves
+nothing about the content. Only headers the receiving server itself
+added are used (the first/topmost occurrence — anything a sender
+forged sits below it). Servers that add none of these headers are
+unaffected.
+
 **Moved emails:** moving a message between folders assigns it a new UID.
 The worker recognises a copy by Message-ID (stored trimmed, with angle
 brackets, on every processed email) **and** matching sender and subject —
