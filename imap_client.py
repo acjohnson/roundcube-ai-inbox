@@ -397,11 +397,23 @@ def _header_address(text):
     return addr if "@" in addr else None
 
 
+def _domains_related(domain_a, domain_b):
+    """True when two domains are equal or one is a subdomain of
+    the other, compared on a dot boundary: reply.github.com is
+    related to github.com, but evilgithub.com and
+    github.com.evil.test are not."""
+    return (domain_a == domain_b
+            or domain_a.endswith("." + domain_b)
+            or domain_b.endswith("." + domain_a))
+
+
 def _delivery_checks(msg, sender):
     """Delivery-legitimacy clues for the triage LLM, as added by the
     receiving server: SPF/DKIM/DMARC verdicts, the SpamAssassin
-    result, the parsed sender address, and any Reply-To whose
-    domain differs from the sender's. {} when the server adds
+    result, the parsed sender address, and any Reply-To at an
+    unrelated domain (equal domains and subdomains of each other,
+    like github.com / reply.github.com, do not count). {} when
+    the server adds
     nothing usable. Clues only -- genuine mail (forwards, mailing
     lists, unsigned local senders) can fail every one of these.
     """
@@ -414,9 +426,9 @@ def _delivery_checks(msg, sender):
     reply_to = _header_address(_first_header(msg, "Reply-To"))
     if reply_to:
         delivery["reply_to"] = reply_to
-        if sender_addr:
-            delivery["reply_to_differs"] = (
-                reply_to.rsplit("@", 1)[-1] != sender_addr.rsplit("@", 1)[-1])
+        if sender_addr and not _domains_related(
+                reply_to.rsplit("@", 1)[-1], sender_addr.rsplit("@", 1)[-1]):
+            delivery["reply_to_differs"] = True
     if set(delivery) == {"sender_address"}:
         # A parseable From address on its own is not a delivery
         # signal (it is already in the prompt's From line); only

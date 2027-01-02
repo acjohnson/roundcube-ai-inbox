@@ -559,6 +559,9 @@ def test_triage_system_prompt_explains_delivery_checks():
     # Passing auth only proves the domain authorized the sender --
     # properly signed bulk spam must not ride a clean pass to track.
     assert "authorized the sending system" in llm_client.TRIAGE_SYSTEM_PROMPT
+    # A Reply-To domain mismatch alone is weak evidence (lists,
+    # ticket systems and newsletters commonly reply elsewhere).
+    assert "weak sign by itself" in llm_client.TRIAGE_SYSTEM_PROMPT
 
 
 def test_triage_prompt_delivery_surfaces_blocklist_tests():
