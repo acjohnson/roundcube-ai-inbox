@@ -364,7 +364,36 @@ def test_parse_email_reply_to_domain_mismatch():
         "Subject: Hi",
     ))
     assert delivery["reply_to"] == "alice@acme.example"
-    assert delivery["reply_to_differs"] is False
+    assert "reply_to_differs" not in delivery
+
+
+def test_parse_email_reply_to_subdomains_and_lookalikes():
+    """Equal domains and subdomains of each other (either way
+    round) are related -- GitHub replies from reply.github.com --
+    while lookalikes sharing a suffix/prefix on no dot boundary
+    (evilgithub.com, github.com.evil.test) are unrelated."""
+    def differs(from_header, reply_to_header):
+        delivery = _parsed_delivery(_raw_with_headers(
+            f"From: {from_header}",
+            f"Reply-To: {reply_to_header}",
+            "Subject: Hi",
+        ))
+        return delivery.get("reply_to_differs", False)
+
+    # Subdomain either way round: related, no flag.
+    assert not differs("GitHub <notifications@github.com>",
+                       "GitHub <reply+x@reply.github.com>")
+    assert not differs("GitHub <reply+x@reply.github.com>",
+                       "GitHub <notifications@github.com>")
+    assert not differs("Alice <alice@mail.acme.example>",
+                       "Alice <alice@acme.example>")
+    # Lookalikes on no dot boundary: unrelated, flagged.
+    assert differs("GitHub <notifications@github.com>",
+                   "Evil <x@evilgithub.com>")
+    assert differs("GitHub <notifications@github.com>",
+                   "Evil <x@github.com.evil.test>")
+    assert differs("Evil <x@github.com.evil.test>",
+                   "GitHub <notifications@github.com>")
 
 
 def test_parse_email_x_spam_score_fallback():
