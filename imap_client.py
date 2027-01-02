@@ -246,7 +246,7 @@ def _empty_email(uid, reason):
     log.warning("%s (UID %s); returning an empty placeholder so this "
                 "message does not stall the queue", reason, uid)
     return {"uid": str(uid), "subject": "", "sender": "", "date": None,
-            "body": "", "message_id": None}
+            "body": "", "message_id": None, "delivery": None}
 
 
 def _message_id(msg):
@@ -268,6 +268,161 @@ def _subject_sender(msg):
     auto-backfill mailbox check compares against these same strings.
     """
     return str(msg.get("Subject", "") or ""), str(msg.get("From", "") or "")
+
+
+def _first_header(msg, name):
+    """First (topmost) occurrence of a header, stringified, or "".
+
+    Servers prepend the headers they add, so the first occurrence is
+    the receiving server's own; anything a sender forged sits below
+    it and is ignored.
+    """
+    values = msg.get_all(name, [])
+    return str(values[0]) if values else ""
+
+
+def _strip_header_comments(text):
+    """Header text with parenthesised comments removed.
+
+    Authentication-Results ARC blocks carry their own nested
+    spf=/dkim=/dmarc= tokens for the forwarded chain; only the
+    top-level verdicts describe this hop, so comments go.
+    """
+    out = []
+    depth = 0
+    escaped = False
+    for ch in text:
+        if escaped:
+            if depth == 0:
+                out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == "(":
+            depth += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            continue
+        if depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+_AUTH_VERDICTS = frozenset(
+    ("pass", "fail", "softfail", "neutral", "none", "temperror", "permerror"))
+
+
+def _auth_verdicts(msg):
+    """SPF/DKIM/DMARC verdicts from the first Authentication-Results
+    header (the receiving server's), with an SPF fallback to the
+    first Received-SPF header. DMARC/SPF keep their single verdict;
+    DKIM collects every signature's verdict (mail often carries
+    two). {} when the server adds neither header.
+    """
+    results = {}
+    raw = _strip_header_comments(_first_header(msg, "Authentication-Results"))
+    if raw:
+        for mech in ("spf", "dkim", "dmarc"):
+            verdicts = [v.lower() for v in re.findall(
+                r"\b" + mech + r"\s*=\s*([A-Za-z]+)", raw, re.IGNORECASE)
+                if v.lower() in _AUTH_VERDICTS]
+            if verdicts:
+                results[mech] = verdicts if mech == "dkim" else verdicts[0]
+    if "spf" not in results:
+        received = _first_header(msg, "Received-SPF").strip().lower()
+        verdict = received.split("(", 1)[0].strip()
+        if verdict in _AUTH_VERDICTS:
+            results["spf"] = verdict
+    return results
+
+
+def _spam_check(msg):
+    """SpamAssassin summary from the first X-Spam-Status header
+    (score, required threshold, matched tests, spam flag), falling
+    back to X-Spam-Score / X-Spam-Flag. {} when the server adds
+    none of them. Malformed values are skipped, never fatal.
+    """
+    info = {}
+    # Unfold to single spaces first: the tests list wraps across
+    # folded lines, and the trailing autolearn=/version= tokens must
+    # not be mistaken for test names.
+    status = " ".join(_first_header(msg, "X-Spam-Status").split())
+    if status:
+        match = re.search(r"score=(-?\d+(?:\.\d+)?)", status, re.IGNORECASE)
+        if match:
+            info["spam_score"] = float(match.group(1))
+        match = re.search(r"required=(-?\d+(?:\.\d+)?)", status, re.IGNORECASE)
+        if match:
+            info["spam_required"] = float(match.group(1))
+        match = re.search(r"tests=\[([^\]]*)\]", status, re.IGNORECASE)
+        if match is None:
+            match = re.search(r"tests=(.+?)(?:\s+\w+=|$)", status, re.IGNORECASE)
+        tests_text = match.group(1) if match else ""
+        tests = [t.strip().strip("[]") for t in tests_text.split(",")
+                 if t.strip().strip("[]")]
+        if tests:
+            info["spam_tests"] = tests
+        if re.match(r"\s*yes\b", status, re.IGNORECASE):
+            info["spam_flagged"] = True
+    if "spam_score" not in info:
+        try:
+            info["spam_score"] = float(_first_header(msg, "X-Spam-Score"))
+        except ValueError:
+            pass
+    if not info.get("spam_flagged") \
+            and _first_header(msg, "X-Spam-Flag").strip().lower() == "yes":
+        info["spam_flagged"] = True
+    return info
+
+
+def _header_address(text):
+    """Email address in a header value (display name ignored),
+    case-folded, or None. Mirrors worker._sender_address: parseaddr
+    first, angle-bracket fallback (parseaddr chokes on bracketed
+    comments like "Bob [Acme] <b@x.de>")."""
+    from email.utils import parseaddr
+
+    if not text:
+        return None
+    text = str(text)
+    addr = parseaddr(text)[1].strip()
+    if "@" not in addr:
+        match = re.search(r"<([^<>]+)>", text)
+        if match:
+            addr = match.group(1).strip()
+    addr = addr.casefold()
+    return addr if "@" in addr else None
+
+
+def _delivery_checks(msg, sender):
+    """Delivery-legitimacy clues for the triage LLM, as added by the
+    receiving server: SPF/DKIM/DMARC verdicts, the SpamAssassin
+    result, the parsed sender address, and any Reply-To whose
+    domain differs from the sender's. {} when the server adds
+    nothing usable. Clues only -- genuine mail (forwards, mailing
+    lists, unsigned local senders) can fail every one of these.
+    """
+    delivery = {}
+    delivery.update(_auth_verdicts(msg))
+    delivery.update(_spam_check(msg))
+    sender_addr = _header_address(sender)
+    if sender_addr:
+        delivery["sender_address"] = sender_addr
+    reply_to = _header_address(_first_header(msg, "Reply-To"))
+    if reply_to:
+        delivery["reply_to"] = reply_to
+        if sender_addr:
+            delivery["reply_to_differs"] = (
+                reply_to.rsplit("@", 1)[-1] != sender_addr.rsplit("@", 1)[-1])
+    if set(delivery) == {"sender_address"}:
+        # A parseable From address on its own is not a delivery
+        # signal (it is already in the prompt's From line); only
+        # ride it along when there is something to show with it.
+        return {}
+    return delivery
 
 
 def _parse_email(data, uid):
@@ -320,6 +475,7 @@ def _parse_email(data, uid):
         "date": date,
         "body": body,
         "message_id": _message_id(msg),
+        "delivery": _delivery_checks(msg, sender) or None,
     }
 
 
