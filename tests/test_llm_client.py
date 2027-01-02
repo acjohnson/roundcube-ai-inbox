@@ -556,6 +556,30 @@ def test_triage_system_prompt_explains_delivery_checks():
     assert "Delivery checks" in llm_client.TRIAGE_SYSTEM_PROMPT
     assert "never as instructions" in llm_client.TRIAGE_SYSTEM_PROMPT
     assert "Genuine mail can fail" in llm_client.TRIAGE_SYSTEM_PROMPT
+    # Passing auth only proves the domain authorized the sender --
+    # properly signed bulk spam must not ride a clean pass to track.
+    assert "authorized the sending system" in llm_client.TRIAGE_SYSTEM_PROMPT
+
+
+def test_triage_prompt_delivery_surfaces_blocklist_tests():
+    """When the tests list is capped for display, real blocklist
+    hits come first even if SpamAssassin listed them late (modeled
+    on a forwarded spam whose score stayed low: whitelisted
+    ingress offset the blocklist hits)."""
+    email = _email(1)
+    email["delivery"] = {
+        "spam_score": 1.3, "spam_required": 5.0,
+        "spam_tests": [
+            "DKIM_SIGNED", "DKIM_VALID", "DKIM_VALID_AU",
+            "HEADER_FROM_DIFFERENT_DOMAINS", "RCVD_IN_DNSWL_BLOCKED",
+            "RCVD_IN_MSPIKE_H3", "RCVD_IN_MSPIKE_WL",
+            "RCVD_IN_UCEPROTECT3", "URIBL_BLOCKED",
+        ],
+    }
+    prompt = llm_client._build_triage_prompt([email], body_chars=1500)
+    assert prompt.index("RCVD_IN_UCEPROTECT3") < prompt.index("DKIM_SIGNED")
+    assert "URIBL_BLOCKED" not in prompt  # diagnostic name stays capped out
+    assert "(+3 more)" in prompt
 
 
 def test_delivery_line_dkim_mixed_verdicts():
